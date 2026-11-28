@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RVC 连续 2D 预览与实时标记识别 · 实施说明</title>
+<style>
+:root{color-scheme:light;--ink:#202831;--muted:#4d5b6a;--red:#a62c3f;--line:#dce1e7;--soft:#f3f5f8;font:16px/1.68 "Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#fff}.wrap{width:min(1020px,calc(100% - 44px));margin:auto}header{background:#20252e;color:#fff;padding:32px 0 28px;border-bottom:4px solid #be4758}header p{margin:0;color:#d9dfe9}h1{font-size:clamp(26px,4.6vw,40px);margin:5px 0 10px;line-height:1.28;letter-spacing:-.02em}nav{display:flex;flex-wrap:wrap;gap:6px 17px;padding:14px 0;border-bottom:1px solid var(--line);font-size:.9rem}a{color:#8f283b;text-underline-offset:3px}a:focus-visible{outline:2px solid #8f283b;outline-offset:3px}main{padding-bottom:32px}section{scroll-margin-top:1rem;border-bottom:1px solid var(--line);padding:12px 0 19px}h2{font-size:24px;margin:12px 0 8px;line-height:1.35}h3{font-size:17px;margin:15px 0 6px}p,ul,ol{margin:8px 0 12px}li+li{margin-top:6px}ul,ol{padding-left:24px}.muted,figcaption{color:var(--muted);font-size:.875rem}.matrix{overflow:auto}table{width:100%;border-collapse:collapse;font-size:.91rem}th,td{padding:9px 11px;border:1px solid var(--line);text-align:left;vertical-align:top}thead th{background:var(--soft)}th[scope=row]{width:22%;font-weight:650}pre{max-width:100%;overflow:auto;background:#242a34;color:#f0f3f8;padding:13px 15px;border-radius:8px;line-height:1.55;font-size:.84rem}code{font-family:Consolas,"Cascadia Mono",monospace}p code,td code,li code{overflow-wrap:anywhere;background:var(--soft);padding:1px 4px}figure{margin:10px 0 14px}figure img{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:9px;background:#20252e}figcaption{margin-top:6px}@media(max-width:620px){.wrap{width:calc(100% - 26px)}header{padding:22px 0}th,td{padding:6px 8px}}@media print{header{background:#fff;color:#000;border:0;padding:0}header p{color:#333}.wrap{width:100%}figure,pre,tr{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header><div class="wrap"><p>RVC-3D-Metrix · 实施交接</p><h1>连续 2D 预览与实时标记识别</h1><p>方案状态：已实施，待目标相机验收 · 2026-11-28</p></div></header>
+<main class="wrap">
+<nav aria-label="文档目录"><a href="#purpose">修改目的</a><a href="#scope">修改范围</a><a href="#behavior">预期功能</a><a href="#core">核心代码</a><a href="#ui">UI 设计</a><a href="#acceptance">验收标准</a><a href="#handoff">实施与交接</a></nav>
+<section id="purpose"><h2>修改目的</h2>
+<p>让操作员在「准备 → 预览试拍」中连续查看 RVC 相机的 2D 画面，借助自动识别并实时叠加的标记调整相机、转台或工件位置。对准后可在同一工作流触发 3D 单拍并恢复预览。首轮以目标相机和当前普通圆标记为准，编码圆可按需作为独立模式验证。</p>
+</section>
+<section id="scope"><h2>修改范围</h2>
+<div class="matrix"><table><thead><tr><th scope="col">模块与入口</th><th scope="col">当前实现</th><th scope="col">计划修改</th></tr></thead><tbody>
+<tr><th scope="row"><code>src/core/rvc_camera.py</code><br><code>RvcCameraSession</code></th><td>相机连接、<code>capture_assets()</code>、图像和三维数据读取。</td><td>新增单次 <code>capture_2d()</code>，返回脱离 SDK 缓冲的图像和采集信息。</td></tr>
+<tr><th scope="row"><code>src/ui/camera_connection.py</code><br><code>CameraConnection</code></th><td>应用的 RVC SDK 串行队列，单工位相机会话。</td><td>增加预览调度与完成信号。任一时间最多一个 SDK 调用在执行，单拍、断开和退出经同一队列协调。</td></tr>
+<tr><th scope="row"><code>src/reconstruction/circle_detection.py</code><br><code>detect_circles()</code></th><td>轮廓候选与逐像素 3D 采样在同一检测入口。</td><td>提取纯图像候选检测，供预览和现有 3D 检测共用。保留候选上限、顺序、极性和警告语义。</td></tr>
+<tr><th scope="row"><code>src/ui/main_window.py</code><br><code>previewCapture</code></th><td>「准备」页有试拍入口，<code>AcquisitionController.capture_single()</code> 已接入单拍。</td><td>在「准备」顶部工具带接入预览开关、识别开关和 3D 单拍，复用现有「2D 图像」视口和底栏。在等待预览结束后调用现有单拍入口，复用原有归档和拼接。</td></tr>
+</tbody></table></div>
+<p>本阶段暂缓外部转台驱动、多相机同步、预览录像、编码圆产品化以及重建算法改造。预览帧作为临时数据。工程归档仍由 3D 采集路径管理。</p>
+<p>实际增加 <code>src/ui/camera_preview.py</code> 管理预览、识别和采集转换，<code>src/ui/frame_preview.py</code> 负责图像与椭圆叠加的统一缩放。已有 <code>AcquisitionController</code> 继续负责单拍、批量采集和帧归档。</p>
+</section>
+<section id="behavior"><h2>预期功能</h2>
+<ol>
+<li>连接相机后打开「预览试拍」。启动预览后，从首个可处理的有效帧开始自动识别普通圆并叠加，无需点选或逐帧触发。顶部开关可临时暂停自动识别，预览继续。关闭时立即清空叠加，重新开启后识别新帧。普通圆序号只在当前帧有效。</li>
+<li>点「3D 单拍」后停止安排下一帧，等当前 2D 取图返回，再发起现有单拍。采集成功后，如果会话仍有效且预览仍被请求，则恢复预览。单拍失败时显示原因，设备仍可用且预览请求仍有效时允许恢复。</li>
+<li>停止、切工程、断开或退出时使会话编号失效，清除画面或叠加。SDK 调用还在执行时，界面显示等待并保持响应，调用结束后再由队列释放设备。</li>
+<li>无标记、候选过多和空图像分别显示；清除失效叠加。设备拔线后显示故障并引导重新连接。</li>
+</ol>
+<p>预览识别仅输出 2D 像素候选。正式重建使用同一次 3D 单拍的像素对齐图像与有序点云，按原有校验和标记映射流程处理。</p>
+</section>
+<section id="core"><h2>核心代码与接入点</h2>
+<h3>取图与设备所有权</h3>
+<p>优先参考 MCC <code>src/core/camera_manager.py</code> 的 <code>capture_2d()</code> 和 <code>src/ui_v2/preview_capture.py</code> 的停止与迟到帧处理。MCC 的线程示例用于对照，Metrix 继续使用自己的 SDK 串行队列。以下为设备层拟新增逻辑，具体调用按目标机型和 Python 绑定验证。</p>
+<pre><code># 伪代码。仅在现有相机工作线程执行。
+if mode == "X2":
+    require_success(camera.Capture2D(camera_id, options))
+    sdk_image = camera.GetImage(camera_id)
+else:
+    require_success(camera.Capture2D(options))
+    sdk_image = camera.GetImage()
+
+require_valid_image(sdk_image)
+return np.array(sdk_image, copy=True)</code></pre>
+<p>本机 SDK 有 <code>X1Capture2D.py</code>、<code>X2Capture2D.py</code> 和 <code>MarkerDetectionExample.py</code>。MCC 对部分 X1 线扫模式使用 3D 取图回退。先在目标机确认 2D → 3D → 2D 是否复现异常，再决定是否启用回退。启用后界面和日志显示实际取图模式。</p>
+<p>当前实现沿用连接时选定的通道，优先使用相机已保存的采集参数，读取失败时使用对应 X1 或 X2 的 SDK 选项默认值。<code>CameraPreviewFrame</code> 保存已脱离 SDK 缓冲的图像及 <code>Capture2D</code> 成功返回时的单调时钟时间戳。当前取图模式为原生 <code>Capture2D</code>。</p>
+<h3>调度与识别边界</h3>
+<pre><code># 伪代码。以下事件由应用控制层处理。
+on_preview_timer:
+    if preview_requested and camera_idle and no_pending_transition:
+        submit_one_capture_2d(session_id, next_frame_id)
+
+on_capture_2d_finished:
+    if waiting_for_transition:
+        dispatch_pending_3d_or_close()
+    elif this_is_current_session:
+        publish_frame()
+        if auto_recognition_enabled:
+            offer_latest_frame_for_detection(session_id, recognition_generation)
+        schedule_next_preview()
+
+on_detection_finished:
+    if auto_recognition_enabled and result.session_id == current_session_id:
+        if result.generation == current_recognition_generation:
+            show_overlay_only_on_matching_frame(result.frame_id)
+
+on_auto_recognition_disabled:
+    invalidate_recognition_generation()
+    discard_pending_detection_and_clear_overlay()</code></pre>
+<ul>
+<li>SDK 串行。停止调度后等待运行中的 SDK 调用完成，再进行单拍或释放。遇到超过软超时的调用，界面提示等待。SDK 取消、超时或受控重启按目标机验证，不能通过并发关闭同一设备句柄来处理。</li>
+<li>识别在独立后台任务中运行，最多一帧执行、一帧待处理，后者只保留最新。帧和识别结果记录相同的会话号、帧号、时间戳和源图尺寸。渲染晚结果时只使用配对帧。显示画面更新更快时可丢弃叠加，或者提交识别帧与图像组成的一对。</li>
+<li>普通圆检测拟提取 <code>detect_circle_candidates(image, params)</code>，输出中心和轮廓等像素数据。现有 <code>detect_circles(image, pointmap)</code> 复用这些候选再做 3D 采样及有效性筛选。GUI 统一用一套坐标变换显示源图和叠加，涵盖 ROI、缩放、留黑及镜像。</li>
+</ul>
+<p><code>MainWindow</code> 调用 <code>CameraPreview.run_acquisition()</code> 停止预览调度并使旧帧失效。<code>CameraConnection.preview_finished</code> 返回后，控制器调用已有 <code>capture_single()</code> 或自动采集入口。采集结束后，仅在设备可用且预览仍被请求时重新安排取图。断开、切工程和退出可在取图时排队，当前 SDK 操作结束后再释放。单次 2D 调用超过 1.5 秒时显示等待状态。</p>
+</section>
+<section id="ui"><h2>UI 与样式设计</h2>
+<figure><img src="assets/metrix-2d-preview-ui.png" width="1220" height="610" alt="预览试拍界面设计稿。顶部准备工具带的预览试拍组提供停止预览、自动识别和 3D 单拍。左侧保留项目对象树，右侧工作区显示带标记的 2D 图像，底栏显示相机状态和标记数量。"><figcaption>界面设计稿 · 沿用当前工作台的页签、顶部工具带、项目对象树及底栏。相机画面为示意。</figcaption></figure>
+<figure><img src="assets/metrix-2d-preview-offline.png" width="1440" height="850" alt="实际工作台使用模拟相机图像，2D 图像页给九个普通圆叠加绿色轮廓和编号。"><figcaption>离线运行截图 · 模拟相机帧，标记序号由实际识别和叠加代码生成。窄窗口可横向滚动顶部工具带。</figcaption></figure>
+<p>在顶部「准备」页的「预览试拍」工具组放置「开始／停止预览」「自动识别」「3D 单拍」。设备连接沿用同一工具带的现有分组。操作按钮使用现有图标在上、文字在下的样式，自动识别默认开启并显示选中态。关闭自动识别后继续预览。单拍自动恢复时沿用当前开关状态，等待 SDK 或单拍时禁用冲突操作。</p>
+<p>左侧保留项目对象树。启动预览时切到主视口的「2D 图像」页显示实时画面及同帧标记，保留「3D 模型」页。窗口变化时保持图像比例。底栏显示设备状态、预览状态和标记数量，详细异常沿用「信息输出」。</p>
+</section>
+<section id="acceptance"><h2>验收标准</h2>
+<p>前置条件为目标 RVC 相机和已安装 SDK、含已知数量普通圆的标记板或工件、无标记背景，以及已记录的型号、固件、SDK 版本、相机模式、通道、分辨率、曝光与增益。</p>
+<div class="matrix"><table><thead><tr><th scope="col">类别</th><th scope="col">操作步骤</th><th scope="col">通过条件</th></tr></thead><tbody>
+<tr><th scope="row">离线 · 识别与回归</th><td>用固定图像测试正常圆、边缘、空图、过多候选。用原有 3D 样本回归。</td><td>正确输出 2D 候选和错误语义。既有 3D 候选顺序、上限、映射和归档行为保持兼容。</td></tr>
+<tr><th scope="row">离线 · 调度</th><td>模拟慢取图、迟到检测、快速点击、单拍、断开和退出。</td><td>SDK 调用无重叠，队列有界，旧会话结果不回填，叠加与源帧一致，句柄只释放一次。</td></tr>
+<tr><th scope="row">实机 · 连续预览</th><td>识别关闭和打开各运行 10 分钟，记录采集、显示与识别帧率、P95 帧龄、丢弃数和内存趋势。</td><td>画面持续刷新，应用可操作，无持续积压或异常内存增长。建议先用 200 ms 调度周期，目标约 5 fps、带叠加画面的帧龄 P95 ≤ 300 ms，最终以目标机基线约定。</td></tr>
+<tr><th scope="row">实机 · 标记叠加</th><td>首次进入预览时直接观察自动叠加。随后关闭和重新开启自动识别，再采样正常光、偏暗、反光、遮挡、进出画面和无标记背景，人工标注代表帧。</td><td>启动预览无需额外操作即可识别。关闭后预览继续，叠加立即清除且迟到结果不回填。重新打开后自动识别新帧。缩放后标记位置仍对应源图。记录检出率、误检及中心偏差。正常光下完整可见标记检出率建议先以 ≥ 95% 作为目标。</td></tr>
+<tr><th scope="row">实机 · 单拍与恢复</th><td>预览中重复至少 20 次 3D 单拍，另测异常断连、重连、切工程与退出。启用自动采集时补测任务前后切换。</td><td>每次成功单拍仅归档一份 3D 结果，预览不入工程。应用按请求恢复预览或明确报告失败，旧帧和叠加不串会话。</td></tr>
+</tbody></table></div>
+<h3>离线验证结果</h3>
+<p>使用 <code>python -m pytest -q</code> 运行回归，108 项通过。<code>tests/test_camera_preview.py</code> 覆盖 X1/X2 参数与缓冲复制、贴边候选和候选上限、2D/3D 候选顺序及深度图配色。<code>tests/test_acquisition_ui.py</code> 覆盖慢取图后单拍并恢复、单拍失败后恢复、重复点击、关闭识别时丢弃迟到结果、空图、模拟故障、切工程和退出时等待设备释放，以及退出过程中保存已触发的 3D 单拍。Windows 下检查了模拟画面的叠加，以及 980 × 630 窗口中的工具带滚动。</p>
+<h3>实机验证状态</h3>
+<p>本机 SDK <code>v1.15.2_34faf1e8</code> 初始化成功并确认了 <code>Capture2D</code> 签名，枚举返回 0 台设备。上表实机步骤均待执行，包括 2D → 3D → 2D、拔线重连、长时间运行和线扫机型行为。</p>
+<p>停止预览后，「信息输出」给出取图、送显和识别速率、待识别帧替换次数及送显帧龄 P95。帧龄以 SDK 成功返回至图像交给视口为准，保留最近 4096 个样本。验收时分别启动启用和关闭识别的预览，按表单独记录系统内存趋势、识别样本和实机参数。</p>
+</section>
+<section id="handoff"><h2>实施与交接</h2>
+<ol>
+<li>先用 SDK 示例验证单次取图，再做短循环和 2D → 3D → 2D，记录机型差异与耗时。关掉其他占用相机的软件。</li>
+<li>实现设备层和预览状态调度，先只显示图像。优先走现有工作台、相机队列和单拍入口。</li>
+<li>提取普通圆 2D 候选逻辑，用固定数据回归，再接识别线程和叠加。保留 3D 归档的既有入口。</li>
+<li>执行验收并保存日志、版本、参数、代表性帧和标注、短录屏，以及实机未达项。最终记录已改文件及机型专有行为。</li>
+</ol>
+<p>已确定先做单相机、普通圆、手动对准。待确认目标相机型号及通道、2D 曝光和增益默认值、最终性能阈值，以及编码圆或线扫回退是否进入首轮。MCC 参考路径以本机 <code>D:/RVC_SRC/Python/MultiCameraCalibration</code> 为根。</p>
+</section>
+</main>
+</body>
+</html>

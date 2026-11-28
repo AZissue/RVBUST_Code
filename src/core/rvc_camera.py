@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Callable
 
 import numpy as np
@@ -21,6 +22,12 @@ class CameraFrame:
     depth: np.ndarray | None = None
     save_mesh: Callable[[Path], bool] | None = None
     pixel_aligned: bool = True
+
+
+@dataclass(frozen=True)
+class CameraPreviewFrame:
+    image: np.ndarray | None
+    captured_at: float
 
 
 def device_text(value):
@@ -164,6 +171,27 @@ class RvcCameraSession:
 
         pixel_aligned = image is None or points is None or self._pixel_aligned(camera)
         return CameraFrame(image, points, depth, save_mesh, pixel_aligned)
+
+    def capture_2d(self):
+        """Take one 2D exposure and copy the SDK image before returning."""
+        camera = self._open_camera()
+        stereo = self.camera_id is not None
+        channel = (self.camera_id,) if stereo else ()
+        loaded, options = camera.LoadCaptureOptionParameters()
+        if not loaded:
+            options = self.sdk.X2_CaptureOptions() if stereo else self.sdk.X1_CaptureOptions()
+        if not camera.Capture2D(*channel, options):
+            raise RuntimeError(f"2D 取图失败。{device_text(self.sdk.GetLastErrorMessage())}")
+        captured_at = monotonic()
+        buffer = camera.GetImage(*channel)
+        image = None
+        if buffer is not None and buffer.IsValid():
+            pixels = np.array(buffer, copy=True)
+            if pixels.size:
+                if buffer.GetType() == self.sdk.ImageTypeEnum.RGB8:
+                    pixels = np.ascontiguousarray(pixels[..., ::-1])
+                image = pixels
+        return CameraPreviewFrame(image, captured_at)
 
     @staticmethod
     def _millimetres(buffer):

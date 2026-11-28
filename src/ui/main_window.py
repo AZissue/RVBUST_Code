@@ -7,7 +7,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
-    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QStackedWidget, QToolButton,
+    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QStackedWidget, QToolButton,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -21,14 +21,15 @@ from src.project.geometry import Asset, FORMATS, PointCloud, read_geometry
 from src.project.library import Project
 from src.reconstruction.live_stitch import capture_and_append
 from src.reconstruction.marker_scan import (
-    FrameStore, load_frame_preview, load_offline_frame, stitch_records,
+    CAPTURE_NAME, FrameStore, load_frame_preview, load_offline_frame, stitch_records,
 )
 
 from .acquisition_dialogs import AcquisitionSetupDialog, QualityDialog
 from .background_task import BackgroundTask, busy_bar
 from .camera_connection import CameraConnection, CameraDialog
+from .camera_preview import CameraPreview
 from .file_picker import pick_file
-from .frame_preview import FrameImageView, frame_assets, read_frame_asset
+from .frame_preview import FrameImageView, frame_assets, image_picture, read_frame_asset
 from .icons import icon, set_button_icon
 from .marker_dialogs import choose_stitch_frames, marker_picture, show_marker_picture
 from .point_cloud_roi import RoiHistory, RoiToolbar
@@ -107,8 +108,13 @@ class MainWindow(QMainWindow):
             self.session_store, turntable=self.simulated_turntable, parent=self,
         )
         self._acquisition_plan = AcquisitionPlan.timed()
+        self.camera_preview = CameraPreview(self.camera_connection, self.acquisition_controller, self)
+        self._resume_preview_view = False
+        self._project_switch = None
+        self._closing_preview = False
         self._quality_dialog = None
         self.frame_items = {}
+        self.marker_record_count = 0
         self.active_frame = None
         self.image_asset = None
         self.live_scene = None
@@ -155,7 +161,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.build_footer())
         self.camera_connection.changed.connect(self.update_camera_status)
         self.camera_connection.notification.connect(self.log_message)
-        self.camera_connection.shutdown_finished.connect(self.close)
+        self.camera_connection.shutdown_finished.connect(self.camera_shutdown_finished)
+        self.camera_preview.changed.connect(self.update_live_preview_status)
+        self.camera_preview.frame_changed.connect(self.show_camera_preview)
+        self.camera_preview.notification.connect(self.log_message)
         self.acquisition_controller.frame_finished.connect(self.finish_capture)
         self.acquisition_controller.state_changed.connect(self.acquisition_state_changed)
         self.acquisition_controller.progress_changed.connect(self.acquisition_progress_changed)
@@ -171,9 +180,20 @@ class MainWindow(QMainWindow):
             self.sample_item.setSelected(True)
 
     def closeEvent(self, event):
+        self._closing_preview |= self.camera_preview.requested or self.camera_connection.operation == "preview"
+        self.camera_preview.stop()
         if self.acquisition_controller.state in ("running", "paused", "stopping"):
-            self.log_message("请先停止自动采集，并等待当前帧保存完成。", "warning")
             event.ignore()
+            if self._closing_preview:
+                self.acquisition_controller.stop()
+            else:
+                self.log_message("请先停止自动采集，并等待当前帧保存完成。", "warning")
+            return
+        if self.camera_connection.operation == "preview":
+            event.ignore()
+            if self.camera_dialog is not None:
+                self.camera_dialog.reject()
+            self.camera_connection.shutdown()
             return
         if (
             self.import_task is not None
@@ -189,22 +209,59 @@ class MainWindow(QMainWindow):
             return
         super().closeEvent(event)
         if event.isAccepted():
+            self._closing_preview = False
             self.viewport.close_gpu()
             self.closed.emit()
 
+    def camera_shutdown_finished(self):
+        if self._project_switch is None:
+            self.close()
+        else:
+            select, self._project_switch = self._project_switch, None
+            select()
+
     def show_camera_dialog(self):
-        if self.camera_connection.operation is not None or self.scan_task is not None:
+        if self.camera_connection.operation not in (None, "preview") or self.scan_task is not None:
             return
+        self.camera_preview.stop()
         if self.camera_dialog is None:
             self.camera_dialog = CameraDialog(self.camera_connection, self)
             self.camera_dialog.finished.connect(self.camera_dialog_closed)
             self.camera_dialog.open()
+            self.update_scan_tools()
         else:
             self.camera_dialog.raise_()
             self.camera_dialog.activateWindow()
 
     def camera_dialog_closed(self):
         self.camera_dialog = None
+        self.update_scan_tools()
+
+    def toggle_camera_preview(self):
+        if self.camera_preview.requested:
+            self.camera_preview.stop()
+        else:
+            self.set_view_mode("2d")
+            self.camera_preview.start()
+
+    def show_camera_preview(self, image, markers):
+        if self._resume_preview_view and image is not None:
+            self._resume_preview_view = False
+            self.set_view_mode("2d")
+        self.image_asset = None
+        try:
+            picture = image_picture(image) if image is not None else None
+        except (ValueError, TypeError) as error:
+            self.camera_preview.stop()
+            self.log_message(str(error), "error")
+            return
+        self.image_view.set_picture(picture, markers)
+
+    def update_live_preview_status(self):
+        status = self.camera_preview.status
+        self.live_preview_status.setText(status.split("，", 1)[0])
+        self.live_preview_status.setToolTip(status)
+        self.update_scan_tools()
 
     def update_camera_status(self):
         connection = self.camera_connection
@@ -277,14 +334,24 @@ class MainWindow(QMainWindow):
             action.setCheckable(True)
             action.setChecked(index == current)
             action.setEnabled(index != current)
-            action.triggered.connect(lambda checked=False, index=index: select(index))
+            action.triggered.connect(
+                lambda checked=False, index=index: self.switch_batch_project(partial(select, index))
+            )
         self.batch_projects.setText(f"切换工程（{current + 1}/{len(names)}）")
         self.batch_projects.setMenu(menu)
         self.batch_projects.show()
 
+    def switch_batch_project(self, select):
+        if self.camera_connection.has_session:
+            self._project_switch = select
+            self.camera_preview.stop()
+            self.camera_connection.shutdown()
+        else:
+            select()
+
     def run_marker_tool(self, name):
-        if name == "captureFrame":
-            self.acquisition_controller.capture_single()
+        if name in ("captureFrame", "previewCapture3d"):
+            self.camera_preview.run_acquisition(self.acquisition_controller.capture_single)
         elif name == "inspectMarkers":
             records = self.frame_store.records()
             current = self.tree.currentItem()
@@ -311,7 +378,7 @@ class MainWindow(QMainWindow):
         )
 
     def start_scan_task(self, caption, operation, on_success):
-        if self.scan_task is not None:
+        if self.scan_task is not None or self._closing_preview:
             return
         self.scan_caption = caption
         self.scan_task = BackgroundTask(operation)
@@ -326,6 +393,9 @@ class MainWindow(QMainWindow):
         caption = self.scan_caption
         self.scan_task = None
         self.scan_caption = ""
+        if self._closing_preview:
+            self.close()
+            return
         self.update_scan_tools()
         self.set_preview_busy(self.preview_busy)
         if error is None:
@@ -336,7 +406,14 @@ class MainWindow(QMainWindow):
 
     def finish_capture(self, update, error=None):
         if error is not None:
-            QMessageBox.warning(self, "采集失败", error)
+            if self.camera_preview.requested or self._closing_preview:
+                self.log_message(f"3D 采集失败：{error}", "error")
+                if not self._closing_preview:
+                    self.toggle_messages.setChecked(True)
+            else:
+                QMessageBox.warning(self, "采集失败", error)
+            return
+        if self._closing_preview:
             return
         path = update if isinstance(update, Path) else update.record.path
         self.refresh_scan_objects()
@@ -457,6 +534,7 @@ class MainWindow(QMainWindow):
         if self.frame_store is None:
             return
         paths = self.frame_store.all_frames()
+        self.marker_record_count = sum(path.name != CAPTURE_NAME for path in paths)
         group = self.tree.topLevelItem(1)
         if paths:
             if self.scan_frame_group is None:
@@ -498,23 +576,41 @@ class MainWindow(QMainWindow):
         acquisition_idle = acquisition_state not in ("running", "paused", "stopping")
         idle = (
             self.import_task is None and self.scan_task is None
-            and self.camera_connection.operation is None and acquisition_idle
+            and self.camera_connection.operation is None and acquisition_idle and not self._closing_preview
         )
-        for name in ("backToProjects", "testImportPointCloud", "testImportModel", "connectCamera"):
+        preview = self.camera_preview
+        device_ready = (
+            self.import_task is None and self.scan_task is None and acquisition_idle
+            and self.camera_connection.operation in (None, "preview")
+            and not self.camera_connection.releasing and not preview.transitioning and not self._closing_preview
+        )
+        preview_ready = device_ready and self.camera_dialog is None and self.camera_connection.connected is not None
+        for name in ("backToProjects", "connectCamera"):
+            self.findChild(QAbstractButton, name).setEnabled(device_ready and self.camera_dialog is None)
+        for name in ("testImportPointCloud", "testImportModel"):
             self.findChild(QAbstractButton, name).setEnabled(idle)
-        self.batch_projects.setEnabled(idle)
+        self.batch_projects.setEnabled(device_ready and self.camera_dialog is None)
+        toggle = self.findChild(QToolButton, "previewCapture")
+        toggle.setText("停止预览" if preview.requested else "开始预览")
+        set_button_icon(toggle, "capture-stop" if preview.requested else "capture-play", 24)
+        toggle.setToolTip(toggle.text())
+        toggle.setEnabled(
+            (preview.requested and not preview.transitioning and not self.camera_connection.releasing)
+            or (preview_ready and self.camera_connection.operation is None)
+        )
+        self.findChild(QToolButton, "previewRecognition").setEnabled(device_ready)
+        self.deferred_stage_tools["previewCapture3d"].setEnabled(preview_ready and has_store)
         self.view_tabs.setEnabled(self.scan_task is None)
         self.update_tree_enabled()
-        paths = self.frame_store.records() if has_store else []
         commands = {
             "captureFrame": (self.camera_connection.connected is not None, "请先在「准备」中连接相机"),
             "importMarkerFrame": (self.align_markers, "请从工程中心新建「标记点拼接」扫描"),
-            "inspectMarkers": (bool(paths), "请先采集或导入识别帧"),
-            "runAlignment": (len(paths) >= 2, "请先采集或导入至少两帧"),
+            "inspectMarkers": (self.marker_record_count > 0, "请先采集或导入识别帧"),
+            "runAlignment": (self.marker_record_count >= 2, "请先采集或导入至少两帧"),
         }
         for name, (ready, hint) in commands.items():
             button = self.deferred_stage_tools[name]
-            button.setEnabled(has_store and idle and ready)
+            button.setEnabled(has_store and ready and (preview_ready if name == "captureFrame" else idle))
             if not has_store:
                 hint = "请先从工程中心创建工程"
             elif not idle:
@@ -525,8 +621,7 @@ class MainWindow(QMainWindow):
         self.findChild(QAbstractButton, "connectTurntable").setEnabled(idle)
         self.findChild(QAbstractButton, "scanSetup").setEnabled(idle)
         self.findChild(QAbstractButton, "startAutoCapture").setEnabled(
-            has_store and idle and self.camera_connection.connected is not None
-            and self.camera_dialog is None
+            has_store and preview_ready
         )
         self.findChild(QAbstractButton, "pauseCapture").setEnabled(
             acquisition_state in ("running", "paused")
@@ -559,9 +654,16 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         self._acquisition_plan = dialog.plan()
-        if start and self.acquisition_controller.start(self._acquisition_plan):
-            mode = "模拟转台角度" if self._acquisition_plan.mode == "turntable" else "定时"
-            self.log_message(f"已开始{mode}自动采集 · {self._acquisition_plan.frame_count} 帧")
+        if start:
+            self.camera_preview.run_acquisition(self.start_auto_capture)
+
+    def start_auto_capture(self):
+        plan = self._acquisition_plan
+        if not self.acquisition_controller.start(plan):
+            return False
+        mode = "模拟转台角度" if plan.mode == "turntable" else "定时"
+        self.log_message(f"已开始{mode}自动采集 · {plan.frame_count} 帧")
+        return True
 
     def toggle_capture_pause(self, checked=False):
         if self.acquisition_controller.state == "paused":
@@ -574,6 +676,9 @@ class MainWindow(QMainWindow):
         pause.setText("继续" if state == "paused" else "暂停" if state == "running" else "暂停／继续")
         if state in ("completed", "stopped", "failed"):
             self.scan_caption = ""
+            self._resume_preview_view = self.camera_preview.requested
+            if self._closing_preview:
+                QTimer.singleShot(0, self.close)
         if state == "paused":
             self.log_message("自动采集已暂停")
         elif state == "stopped":
@@ -623,7 +728,13 @@ class MainWindow(QMainWindow):
         row.setSpacing(0)
         self.stage_tools = QStackedWidget()
         self.deferred_stage_tools: dict[str, QToolButton] = {}
-        row.addWidget(self.stage_tools)
+        self.stage_scroll = QScrollArea()
+        self.stage_scroll.setObjectName("stageToolScroll")
+        self.stage_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.stage_scroll.setWidgetResizable(True)
+        self.stage_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.stage_scroll.setWidget(self.stage_tools)
+        row.addWidget(self.stage_scroll, 1)
 
         locate_reference = partial(self.locate_group, 0)
         locate_scans = partial(self.locate_group, 1)
@@ -637,7 +748,11 @@ class MainWindow(QMainWindow):
                     ("转台标定", "calibrateTurntable", "inspect", None),
                     ("验证标定", "verifyCalibration", "check", None),
                 )),
-                ("预览试拍", (("试拍", "previewCapture", "scan", None),)),
+                ("预览试拍", (
+                    ("开始预览", "previewCapture", "capture-play", self.toggle_camera_preview),
+                    ("自动识别", "previewRecognition", "inspect", self.camera_preview.set_recognition),
+                    ("3D 单拍", "previewCapture3d", "scan", None),
+                )),
                 ("扫描方案", (
                     ("方案设置", "scanSetup", "settings", lambda checked=False: self.show_acquisition_setup(False)),
                     ("定位参考模型", "locateReference", "model", locate_reference),
@@ -716,6 +831,9 @@ class MainWindow(QMainWindow):
                 group, buttons = self.tool_group(title)
                 for text, name, glyph, action in actions:
                     button = self.tool_button(text, name, glyph)
+                    if name == "previewRecognition":
+                        button.setCheckable(True)
+                        button.setChecked(self.camera_preview.recognition)
                     if action is None:
                         self.deferred_stage_tools[name] = button
                         button.clicked.connect(lambda checked=False, name=name: self.stage_tool_requested.emit(name))
@@ -729,7 +847,6 @@ class MainWindow(QMainWindow):
             tools.addStretch()
             self.stage_tools.addWidget(page)
 
-        row.addStretch()
         view, buttons = self.tool_group("视图")
         is_cloud = self.asset is not None and self.asset.kind == "point_cloud"
         self.toggle = self.tool_button("显示点云" if is_cloud else "显示模型", "toggleSample", "model")
@@ -765,6 +882,9 @@ class MainWindow(QMainWindow):
 
     def finish_test_import(self, result, error):
         self.import_task = None
+        if self._closing_preview:
+            self.close()
+            return
         self.update_scan_tools()
         self.set_preview_busy(self.preview_busy)
         if error is not None:
@@ -967,6 +1087,8 @@ class MainWindow(QMainWindow):
 
     def switch_view(self, mode, checked=True):
         self.set_view_mode(mode)
+        if mode == "2d" and self.camera_preview.requested:
+            return
         if mode == "3d" and self.sample_item is not None:
             with QSignalBlocker(self.tree):
                 self.tree.setCurrentItem(self.sample_item)
@@ -1082,6 +1204,9 @@ class MainWindow(QMainWindow):
         self.camera_status = label("相机未连接", "footerText")
         self.camera_status.setTextFormat(Qt.TextFormat.PlainText)
         row.addWidget(self.camera_status)
+        self.live_preview_status = label("", "footerText")
+        self.live_preview_status.setTextFormat(Qt.TextFormat.PlainText)
+        row.addWidget(self.live_preview_status)
         row.addStretch()
         self.loading_caption = label("正在生成三维预览", "footerText")
         self.loading_bar = busy_bar("三维预览加载进度")
@@ -1136,6 +1261,8 @@ class MainWindow(QMainWindow):
         self.stage_index = index
         self.stage_group.button(index).setChecked(True)
         self.stage_tools.setCurrentIndex(index)
+        self.stage_tools.setMinimumWidth(self.stage_tools.currentWidget().minimumSizeHint().width())
+        self.stage_scroll.horizontalScrollBar().setValue(0)
         self.log_message(f"当前阶段：{STAGES[index][1]}")
 
     def on_item_changed(self, item, column):
@@ -1177,6 +1304,8 @@ class MainWindow(QMainWindow):
     def preview_frame_asset(self, item, path, kind):
         if kind in ("image", "depth"):
             self.set_view_mode("2d")
+            if self.camera_preview.requested:
+                return
             if self.image_asset == (path, kind) and not self.image_view.picture.isNull():
                 return
             self.image_view.set_picture()
@@ -1194,6 +1323,8 @@ class MainWindow(QMainWindow):
         if self.tree.currentItem() is not item:
             return
         if kind in ("image", "depth"):
+            if self.camera_preview.requested:
+                return
             self.image_asset = path, kind
             self.image_view.set_picture(data)
         else:

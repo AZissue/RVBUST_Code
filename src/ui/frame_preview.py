@@ -1,8 +1,8 @@
 from zipfile import BadZipFile
 
 import numpy as np
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import QLabel
 
 from src.project.geometry import Asset, prepare_point_cloud, read_geometry
@@ -42,15 +42,23 @@ def read_frame_asset(path, kind):
         return (), prepare_point_cloud(points, None)
     if kind == "depth":
         data = depth_picture(data)
-    elif data.ndim == 3:
+    return image_picture(data)
+
+
+def image_picture(data):
+    if data.ndim == 3 and data.shape[2] == 1:
+        data = data[..., 0]
+    if data.ndim == 3 and data.shape[2] == 4 and data.dtype == np.uint8:
         import cv2
 
-        data = cv2.cvtColor(data, cv2.COLOR_BGR2RGB)
+        data = cv2.cvtColor(data, cv2.COLOR_BGRA2BGR)
+    if data.ndim == 3 and data.shape[2] != 3:
+        raise ValueError("本帧的图像格式无法预览。")
     data = np.ascontiguousarray(data)
     image_format = {
         (2, np.dtype("uint8")): QImage.Format.Format_Grayscale8,
         (2, np.dtype("uint16")): QImage.Format.Format_Grayscale16,
-        (3, np.dtype("uint8")): QImage.Format.Format_RGB888,
+        (3, np.dtype("uint8")): QImage.Format.Format_BGR888,
     }.get((data.ndim, data.dtype))
     if image_format is None:
         raise ValueError("本帧的图像格式无法预览。")
@@ -71,9 +79,9 @@ def depth_picture(depth):
         values = depth[valid]
         low, high = values.min(), values.max()
         grayscale[valid] = 128 if high == low else (255 * ((values - low) / (high - low))).astype(np.uint8)
-    rgb = cv2.cvtColor(cv2.applyColorMap(grayscale, cv2.COLORMAP_TURBO), cv2.COLOR_BGR2RGB)
-    rgb[~valid] = 0
-    return rgb
+    colors = cv2.applyColorMap(grayscale, cv2.COLORMAP_TURBO)
+    colors[~valid] = 0
+    return colors
 
 
 class FrameImageView(QLabel):
@@ -82,9 +90,11 @@ class FrameImageView(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setAccessibleName("工程二维视图")
         self.picture = QImage()
+        self.markers = ()
 
-    def set_picture(self, picture=None):
+    def set_picture(self, picture=None, markers=()):
         self.picture = picture if picture is not None else QImage()
+        self.markers = markers
         self.update()
 
     def paintEvent(self, event):
@@ -98,3 +108,21 @@ class FrameImageView(QLabel):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawImage(area, self.picture)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setClipRect(area)
+        painter.setPen(QPen(QColor("#7bffb0"), 2))
+        sx, sy = area.width() / self.picture.width(), area.height() / self.picture.height()
+        for index, marker in enumerate(self.markers, 1):
+            x, y = marker["pixel"]
+            width, height, angle = marker["ellipse_2d"]
+            painter.save()
+            painter.translate(area.x() + (x + 0.5) * sx, area.y() + (y + 0.5) * sy)
+            painter.scale(sx, sy)
+            painter.rotate(angle)
+            pen = painter.pen()
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawEllipse(QRectF(-width / 2, -height / 2, width, height))
+            painter.restore()
+            centre = QPointF(area.x() + (x + 0.5) * sx, area.y() + (y + 0.5) * sy)
+            painter.drawText(centre + QPointF(4, -4), str(index))

@@ -55,6 +55,8 @@ def _is_concentric_ring(
 
 def _grayscale(image):
     image = np.asarray(image)
+    if image.ndim == 3 and image.shape[2] == 1:
+        image = image[..., 0]
     if image.dtype == np.uint16:
         image = (image / 256).astype(np.uint8)
     if image.dtype != np.uint8:
@@ -73,6 +75,15 @@ class _TooManyCircles(ValueError):
     pass
 
 
+def detect_circle_candidates(image, params=CircleParameters(), *, candidate_limit=24):
+    """Return ordinary circle candidates in source-image pixel coordinates."""
+    params.validate()
+    gray = _grayscale(image)
+    if not gray.size:
+        raise ValueError("相机返回空图像")
+    return _detect_candidates(gray, params, candidate_limit)
+
+
 def detect_circles(image, pointmap, params=CircleParameters(), *, candidate_limit=24):
     params.validate()
     gray = _grayscale(image)
@@ -83,6 +94,34 @@ def detect_circles(image, pointmap, params=CircleParameters(), *, candidate_limi
             "原始有序点云必须逐像素对应图像，点数=宽×高；不能用裁剪或无序PLY"
         )
     points = points.reshape(h, w, 3)
+    dots = _detect_candidates(gray, params, candidate_limit)
+    for dot in dots:
+        x, y = dot["pixel"]
+        cx, cy = int(round(x)), int(round(y))
+        minor_axis = min(dot["ellipse_2d"][:2])
+        r = max(1, min(params.depth_radius, int(max(1, minor_axis * 0.25))))
+        x0, x1 = max(0, cx - r), min(w, cx + r + 1)
+        y0, y1 = max(0, cy - r), min(h, cy + r + 1)
+        patch = points[y0:y1, x0:x1]
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        valid = (
+            np.isfinite(patch).all(axis=2)
+            & np.any(patch != 0, axis=2)
+            & ((xx - x) ** 2 + (yy - y) ** 2 <= r * r)
+        )
+        samples = patch[valid]
+        xyz = None
+        if len(samples) >= 3:
+            median = np.median(samples, axis=0)
+            stable = np.abs(samples[:, 2] - median[2]) <= params.depth_spread
+            if stable.sum() >= 3 and stable.mean() >= 0.7:
+                xyz = np.median(samples[stable], axis=0)
+        dot.update(xyz=xyz, valid_3d=xyz is not None)
+    return dots
+
+
+def _detect_candidates(gray, params, candidate_limit):
+    h, w = gray.shape
     flag = cv2.THRESH_BINARY_INV if params.polarity == "dark" else cv2.THRESH_BINARY
     _, binary = cv2.threshold(
         gray,
@@ -147,36 +186,9 @@ def detect_circles(image, pointmap, params=CircleParameters(), *, candidate_limi
                 f"圆点候选超过{candidate_limit}个，请缩小半径范围或调整灰度阈值；本版不截断候选后猜测匹配"
             )
 
-    dots = []
-    for radius, x, y, ellipse, circularity in unique:
-        cx, cy = int(round(x)), int(round(y))
-        minor_axis = min(ellipse[:2])
-        r = max(1, min(params.depth_radius, int(max(1, minor_axis * 0.25))))
-        x0, x1 = max(0, cx - r), min(w, cx + r + 1)
-        y0, y1 = max(0, cy - r), min(h, cy + r + 1)
-        patch = points[y0:y1, x0:x1]
-        yy, xx = np.mgrid[y0:y1, x0:x1]
-        valid = (
-            np.isfinite(patch).all(axis=2)
-            & np.any(patch != 0, axis=2)
-            & ((xx - x) ** 2 + (yy - y) ** 2 <= r * r)
-        )
-        samples = patch[valid]
-        xyz = None
-        if len(samples) >= 3:
-            median = np.median(samples, axis=0)
-            stable = np.abs(samples[:, 2] - median[2]) <= params.depth_spread
-            if stable.sum() >= 3 and stable.mean() >= 0.7:
-                xyz = np.median(samples[stable], axis=0)
-        dots.append(
-            dict(
-                pixel=[x, y],
-                radius=radius,
-                ellipse_2d=list(ellipse),
-                circularity=circularity,
-                xyz=xyz,
-                valid_3d=xyz is not None,
-            )
-        )
+    dots = [
+        dict(pixel=[x, y], radius=radius, ellipse_2d=list(ellipse), circularity=circularity)
+        for radius, x, y, ellipse, circularity in unique
+    ]
     dots.sort(key=lambda dot: (round(dot["pixel"][1], 1), dot["pixel"][0]))
     return dots

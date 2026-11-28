@@ -78,6 +78,8 @@ QPushButton[stage="true"]:checked {
 }
 QPushButton[stage="true"]:focus { border-color: #ff9298; }
 QFrame#stageTools { background: #292929; border-bottom: 1px solid #414141; }
+QScrollArea#stageToolScroll, QScrollArea#stageToolScroll QWidget#qt_scrollarea_viewport { background: #292929; }
+QScrollArea#stageToolScroll QScrollBar:horizontal { height: 9px; }
 QFrame#stageToolGroup { background: #292929; border-right: 1px solid #414141; }
 QLabel#toolGroupTitle { color: #9d9d9d; font-size: 11px; }
 QLabel#toolAlgorithm {

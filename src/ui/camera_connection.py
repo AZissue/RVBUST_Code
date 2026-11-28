@@ -24,6 +24,8 @@ class CameraConnection(QObject):
     notification = Signal(str, str)
     shutdown_finished = Signal()
     capture_finished = Signal(object, object)
+    preview_finished = Signal(object, object, object)
+    release_requested = Signal()
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -35,6 +37,8 @@ class CameraConnection(QObject):
         self.connected = None
         self.error = None
         self.has_session = False
+        self._preview_key = None
+        self._pending_release = None
 
     def discover(self):
         self._start("discover", self._session.discover)
@@ -43,7 +47,14 @@ class CameraConnection(QObject):
         self._start("connect", partial(self._session.connect, serial))
 
     def disconnect_camera(self):
-        self._start("disconnect", self._session.disconnect)
+        self._release("disconnect", self._session.disconnect)
+
+    def capture_preview(self, key):
+        if self.operation is not None or self.connected is None:
+            return False
+        self._preview_key = key
+        self._start("preview", self._session.capture_2d)
+        return True
 
     def capture(self, process_frame):
         if self.operation is not None:
@@ -52,7 +63,21 @@ class CameraConnection(QObject):
         return True
 
     def shutdown(self):
-        self._start("shutdown", self._session.shutdown)
+        self._release("shutdown", self._session.shutdown)
+
+    @property
+    def releasing(self):
+        return self._pending_release is not None or self.operation in ("disconnect", "shutdown")
+
+    def _release(self, operation, work):
+        if self.operation == "preview":
+            if self._pending_release is None or operation == "shutdown":
+                self._pending_release = (operation, work)
+            self.release_requested.emit()
+            self.changed.emit()
+        elif self.operation is None:
+            self._start(operation, work)
+            self.release_requested.emit()
 
     def _start(self, operation, work):
         if self.operation is not None:
@@ -70,6 +95,15 @@ class CameraConnection(QObject):
         operation = self.operation
         self.operation = self._task = None
         self.error = error
+        if operation == "preview":
+            key, self._preview_key = self._preview_key, None
+            if self._pending_release is not None:
+                release, self._pending_release = self._pending_release, None
+                self._start(*release)
+                return
+            self.preview_finished.emit(key, result, error)
+            self.changed.emit()
+            return
         if operation == "discover":
             if error is None:
                 self.version, self.devices = result
@@ -157,7 +191,7 @@ class CameraDialog(QDialog):
             connection.discover()
 
     def reject(self):
-        if self.connection.operation is None:
+        if self.connection.operation in (None, "preview"):
             super().reject()
 
     def connect_selected(self):
@@ -189,8 +223,8 @@ class CameraDialog(QDialog):
         self.device_list.setEnabled(idle and connected is None and bool(connection.devices))
         self.refresh.setEnabled(idle and connected is None)
         self.connect.setEnabled(idle and connected is None and camera is not None)
-        self.disconnect.setEnabled(idle and connected is not None)
-        self.close_button.setEnabled(idle)
+        self.disconnect.setEnabled((idle or operation == "preview") and not connection.releasing and connected is not None)
+        self.close_button.setEnabled(idle or operation == "preview")
         mode = connected[1] if connected else (" / ".join(camera.modes) if camera else "")
         self.fields["mode"].setText(mode or "—")
         self.fields["version"].setText(connection.version or "—")
@@ -201,9 +235,10 @@ class CameraDialog(QDialog):
             "connect": "正在连接…",
             "disconnect": "正在断开…",
             "shutdown": "正在释放相机资源…",
+            "preview": "正在等待 2D 取图…" if connection.releasing else "正在进行 2D 取图…",
         }
         if operation is not None:
-            status = messages[operation]
+            status = messages.get(operation, "正在采集…")
         elif connection.error is not None:
             status = connection.error
         elif connected:

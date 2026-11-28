@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.acquisition.quality import evaluate_session
-from src.core.rvc_camera import CameraFrame
+from src.core.rvc_camera import CameraFrame, CameraPreviewFrame
 from src.project.library import ProjectLibrary
 from src.project.scan import ScanSettings
 from src.ui.acquisition_dialogs import AcquisitionSetupDialog, QualityDialog
@@ -118,6 +118,173 @@ class AcquisitionUiTest(unittest.TestCase):
             self.assertEqual(reopened.acquisition_controller.state, "idle")
             self.assertFalse(reopened.simulated_turntable.is_connected)
             self.assertEqual(reopened.session_store.latest().session_id, session.session_id)
+
+    def test_preview_drains_before_single_capture_and_resumes_with_live_markers(self):
+        with TemporaryDirectory() as directory:
+            window = self.make_window(Path(directory))
+            session = window.camera_connection._session
+            image, points = sample_frame()
+            entered, release = Event(), Event()
+            order = []
+
+            def capture_preview():
+                order.append("2d")
+                if not entered.is_set():
+                    entered.set()
+                    assert release.wait(5)
+                return CameraPreviewFrame(image, monotonic())
+
+            def capture_3d():
+                order.append("3d")
+                if order.count("3d") == 2:
+                    raise RuntimeError("模拟 3D 取图失败")
+                return CameraFrame(image, points)
+
+            preview = window.findChild(QAbstractButton, "previewCapture")
+            single = window.findChild(QAbstractButton, "previewCapture3d")
+            recognition = window.findChild(QAbstractButton, "previewRecognition")
+            with patch.object(session, "capture_2d", capture_preview), patch.object(session, "capture_assets", capture_3d):
+                try:
+                    self.assertTrue(recognition.isChecked())
+                    preview.click()
+                    self.wait_for(entered.is_set)
+                    single.click()
+                    single.click()
+                    self.assertEqual(order, ["2d"])
+                    self.assertIn("等待", window.live_preview_status.text())
+                finally:
+                    release.set()
+                self.wait_for(lambda: len(window.image_view.markers) == 5)
+                self.assertEqual(order[:3], ["2d", "3d", "2d"])
+                self.assertEqual(order.count("3d"), 1)
+                self.assertEqual(len(window.frame_store.all_frames()), 1)
+                self.assertIs(window.view_stack.currentWidget(), window.image_view)
+                recognition.click()
+                self.assertFalse(window.image_view.markers)
+                recognition.click()
+                self.wait_for(lambda: len(window.image_view.markers) == 5)
+                single.click()
+                self.wait_for(lambda: "模拟 3D 取图失败" in window.message_output.toPlainText())
+                self.wait_for(lambda: len(window.image_view.markers) == 5)
+                self.assertEqual(len(window.frame_store.all_frames()), 1)
+                preview.click()
+                self.assertTrue(window.image_view.picture.isNull())
+                self.wait_for(lambda: window.camera_connection.operation is None)
+
+    def test_close_waits_for_2d_and_releases_only_once(self):
+        with TemporaryDirectory() as directory:
+            window = self.make_window(Path(directory))
+            session = window.camera_connection._session
+            entered, release = Event(), Event()
+
+            def capture():
+                entered.set()
+                assert release.wait(5)
+                return CameraPreviewFrame(sample_frame()[0], monotonic())
+
+            with patch.object(session, "capture_2d", capture), patch.object(session, "shutdown") as shutdown:
+                try:
+                    window.findChild(QAbstractButton, "previewCapture").click()
+                    self.wait_for(entered.is_set)
+                    self.assertFalse(window.close())
+                    self.assertFalse(window.close())
+                    self.assertTrue(window.isVisible())
+                    shutdown.assert_not_called()
+                finally:
+                    release.set()
+                self.wait_for(lambda: not window.isVisible())
+                shutdown.assert_called_once_with()
+                self.assertTrue(window.image_view.picture.isNull())
+
+    def test_close_during_preview_single_shot_preserves_archive_and_exits(self):
+        with TemporaryDirectory() as directory:
+            window = self.make_window(Path(directory))
+            session = window.camera_connection._session
+            entered, release = Event(), Event()
+            image, points = sample_frame()
+
+            def capture_3d():
+                entered.set()
+                assert release.wait(5)
+                return CameraFrame(image, points)
+
+            with patch.object(session, "capture_2d", side_effect=lambda: CameraPreviewFrame(image, monotonic())), patch.object(
+                session, "capture_assets", capture_3d,
+            ), patch.object(session, "shutdown") as shutdown, patch.object(window, "show_live_scene") as show_scene:
+                try:
+                    window.findChild(QAbstractButton, "previewCapture").click()
+                    window.findChild(QAbstractButton, "previewCapture3d").click()
+                    self.wait_for(entered.is_set)
+                    self.assertFalse(window.close())
+                    shutdown.assert_not_called()
+                finally:
+                    release.set()
+                self.wait_for(lambda: not window.isVisible())
+                self.assertEqual(len(window.frame_store.all_frames()), 1)
+                show_scene.assert_not_called()
+                shutdown.assert_called_once_with()
+
+    def test_preview_discards_late_detection_and_reports_capture_fault(self):
+        with TemporaryDirectory() as directory:
+            window = self.make_window(Path(directory))
+            session = window.camera_connection._session
+            detecting, release = Event(), Event()
+            image, _ = sample_frame()
+
+            def detect(_image):
+                detecting.set()
+                assert release.wait(5)
+                return [{"pixel": [10, 10], "ellipse_2d": [8, 8, 0]}]
+
+            with patch("src.ui.camera_preview.detect_circle_candidates", detect), patch.object(
+                session, "capture_2d", side_effect=[
+                    CameraPreviewFrame(image, monotonic()),
+                    CameraPreviewFrame(None, monotonic()),
+                    RuntimeError("设备不可用"),
+                ],
+            ), patch.object(session, "disconnect") as disconnect:
+                try:
+                    window.findChild(QAbstractButton, "previewCapture").click()
+                    self.wait_for(detecting.is_set)
+                    window.findChild(QAbstractButton, "previewRecognition").click()
+                finally:
+                    release.set()
+                self.wait_for(lambda: window.camera_preview._detection is None)
+                self.assertFalse(window.image_view.markers)
+                self.wait_for(lambda: "空图像" in window.live_preview_status.text())
+                self.assertTrue(window.image_view.picture.isNull())
+                self.wait_for(lambda: window.camera_connection.connected is None)
+                self.assertIn("重新连接", window.live_preview_status.text())
+                self.assertIn("设备不可用", window.message_output.toPlainText())
+                disconnect.assert_called_once_with()
+
+    def test_batch_switch_waits_for_preview_and_sdk_shutdown(self):
+        with TemporaryDirectory() as directory:
+            window = self.make_window(Path(directory))
+            session = window.camera_connection._session
+            entered, release = Event(), Event()
+            order = []
+
+            def capture():
+                entered.set()
+                assert release.wait(5)
+                order.append("2d")
+                return CameraPreviewFrame(sample_frame()[0], monotonic())
+
+            with patch.object(session, "capture_2d", capture), patch.object(
+                session, "shutdown", side_effect=lambda: order.append("shutdown"),
+            ):
+                try:
+                    window.findChild(QAbstractButton, "previewCapture").click()
+                    self.wait_for(entered.is_set)
+                    window.set_batch_projects(["当前工程", "下一个工程"], 0, lambda index: order.append(index))
+                    window.batch_projects.menu().actions()[1].trigger()
+                    self.assertEqual(order, [])
+                finally:
+                    release.set()
+                self.wait_for(lambda: len(order) == 3)
+                self.assertEqual(order, ["2d", "shutdown", 1])
+                self.assertTrue(window.image_view.picture.isNull())
 
     def test_pause_resume_and_stop_use_real_tool_buttons(self):
         with TemporaryDirectory() as directory:
