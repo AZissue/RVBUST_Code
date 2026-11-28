@@ -4,7 +4,7 @@ QWidget {
     font-family: "Segoe UI", "Microsoft YaHei UI";
     font-size: 13px;
 }
-QFrame#header, QFrame#objects, QFrame#workflow { background: #242424; }
+QFrame#header, QFrame#objects { background: #242424; }
 QFrame#header { border-bottom: 1px solid #393939; }
 QLabel#brandMark {
     color: #ffffff; background: #bd2431; border: 1px solid #bd2431;
@@ -19,53 +19,110 @@ QLabel#projectTitle {
     border-left: 3px solid #b94751; border-radius: 6px;
     padding: 9px 10px;
 }
-QLabel#stepCount { color: #ef777e; font-size: 12px; }
-QLabel#stageTitle { font-size: 28px; font-weight: 650; color: #f4f4f4; }
-QLabel#stageDescription, QLabel#fieldName, QLabel#viewHint, QLabel#footerText {
-    color: #b6b6b6; font-size: 12px;
-}
-QLabel#fieldValue { color: #e5e5e5; font-size: 13px; }
-QLabel#viewHint, QFrame#viewToolbar { background: #292929; }
-QFrame#viewToolbar { border-bottom: 1px solid #393939; }
+QLabel#viewHint, QLabel#footerText { color: #b6b6b6; font-size: 12px; }
+QLabel#viewHint { background: #292929; }
 QLabel#viewHint { border-top: 1px solid #393939; }
+QWidget#viewportTabs { background: #252525; border-bottom: 1px solid #393939; }
+QPushButton[viewTab="true"] { padding: 3px 14px; }
 QFrame#footer { background: #1a1a1a; border-top: 1px solid #393939; }
-QFrame#detailPanel, QFrame#devicePanel {
-    background: #2c2c2c; border: 1px solid #3e3e3e; border-radius: 7px;
+QDialog#cameraDialog { background: #242424; }
+QDialog#markerDialog, QDialog#markerDialog QListWidget { background: #242424; }
+QDialog#cameraDialog QComboBox {
+    background: #303030; border: 1px solid #4b4b4b; border-radius: 5px;
+    padding: 6px 8px;
+}
+QDialog#cameraDialog QComboBox:focus { border-color: #ff9298; }
+QDialog#cameraDialog QComboBox QAbstractItemView {
+    color: #e5e5e5; background: #303030; selection-background-color: #462b31;
+}
+QDialog#cameraDialog QPushButton:disabled { color: #858585; background: #292929; }
+QDialog#cameraDialog QPushButton#openRvcCamera:enabled {
+    color: #fff0f2; background: #812f3a; border-color: #aa5a63;
+}
+QDialog#cameraDialog QPushButton#openRvcCamera:hover:enabled { background: #963a46; }
+QLabel#cameraDialogStatus { color: #d4c4c6; }
+QLabel[systemReading="true"] {
+    color: #d3d3d3; font-size: 12px; min-width: 65px; padding-left: 8px;
+    border-left: 1px solid #393939;
 }
 QSplitter::handle { background: #383838; width: 3px; }
 QSplitter::handle:hover { background: #e44a52; }
+QFrame#roiToolbar { background: #252525; border: 1px solid #393939; border-radius: 6px; }
+QFrame#roiToolbar QToolButton {
+    min-width: 36px; padding: 2px 3px; border: 1px solid transparent; border-radius: 5px;
+}
+QFrame#roiToolbar QToolButton:hover { background: #363636; }
+QFrame#roiToolbar QToolButton:checked {
+    color: #ffc3c6; background: #472729; border-color: #a0444b;
+}
+QFrame#roiToolbar QToolButton:focus { border-color: #ff9298; }
+QFrame#roiToolbar QToolButton:disabled { color: #858585; }
+QLabel#roiStatus { color: #c4c4c4; font-size: 12px; }
 QPushButton {
     color: #e1e1e1; background: #303030; border: 1px solid #4b4b4b;
     border-radius: 5px; padding: 6px 11px;
 }
 QPushButton:hover { background: #3b3b3b; border-color: #686868; }
+QPushButton:checked { color: #ffe0e2; background: #462b31; border-color: #96545e; }
 QPushButton:focus { border-color: #ff9298; }
-QPushButton:checked { color: #ffc3c6; background: #462427; border-color: #a0444b; }
+QPushButton[headerAction="true"] {
+    background: transparent; border-color: #484848; padding: 5px 10px;
+}
 QPushButton[stage="true"] {
-    min-width: 72px; min-height: 24px; background: transparent; border-color: transparent;
+    color: #b6b6b6; min-width: 56px; min-height: 32px; max-height: 32px; padding: 0 9px;
+    background: transparent; border: 1px solid transparent; border-radius: 7px;
 }
-QPushButton[stage="true"]:hover { color: #ffc3c6; background: #363636; }
-QPushButton[stage="true"]:focus { border-color: #ff9298; }
+QPushButton[stage="true"]:hover { color: #f0f0f0; background: #303030; }
 QPushButton[stage="true"]:checked {
-    color: #ffc3c6; background: #472729; border-color: #a0444b;
+    color: #ffe0e2; background: #462b31; border-color: #96545e;
 }
-QPushButton#nextStage {
-    color: #ffffff; background: #bd2431; font-weight: 650; min-height: 23px;
+QPushButton[stage="true"]:focus { border-color: #ff9298; }
+QFrame#stageTools { background: #292929; border-bottom: 1px solid #414141; }
+QFrame#stageToolGroup { background: #292929; border-right: 1px solid #414141; }
+QLabel#toolGroupTitle { color: #9d9d9d; font-size: 11px; }
+QLabel#toolAlgorithm {
+    color: #ffc3c6; background: #3d2c2e; border: 1px solid #624147;
+    border-radius: 4px; padding: 3px 7px; font-size: 12px;
 }
-QPushButton#nextStage:hover { background: #c72c39; }
-QPushButton#nextStage:focus { border-color: #ffc3c6; }
+QToolButton[stageTool="true"] {
+    color: #e1e1e1; background: transparent; border: 1px solid transparent;
+    border-radius: 7px; padding: 6px 8px; font-size: 12px;
+}
+QToolButton[stageTool="true"]:hover { background: #3b3b3b; border-color: #555555; }
+QToolButton[stageTool="true"]:checked { color: #ffe0e2; background: #462b31; border-color: #96545e; }
+QToolButton[stageTool="true"]:focus { border-color: #ff9298; }
+QToolButton[stageTool="true"]:disabled {
+    color: #7d7d7d; background: transparent; border-color: transparent;
+}
 QTreeWidget#objectTree {
     background: #202020; border: 1px solid #363636; border-radius: 7px;
     padding: 5px 3px; outline: 0; show-decoration-selected: 0;
 }
 QTreeWidget#objectTree::item {
     min-height: 32px; padding: 1px 5px; border: 1px solid transparent;
-    border-radius: 5px;
+    border-radius: 6px;
 }
 QTreeWidget#objectTree::item:hover { background: #2c2c2e; }
 QTreeWidget#objectTree::item:selected {
-    background: #492d33; color: #fff0f2; border-color: #70434a;
+    background: #462b31; color: #ffe0e2; border-color: #96545e;
 }
 QTreeWidget#objectTree::item:selected:focus { border-color: #ad626d; }
-QTreeWidget#objectTree::branch:selected { background: #202020; border: 0; border-radius: 0; }
+QFrame#messagePanel { background: #1d1d1d; border-top: 1px solid #393939; }
+QFrame#messageHeader { background: #262626; border-bottom: 1px solid #363636; }
+QLabel#messageTitle { color: #dedede; font-size: 12px; font-weight: 600; }
+QPushButton[messageTool="true"] {
+    color: #c8c8c8; background: transparent; border-color: transparent;
+    padding: 3px 7px; font-size: 12px;
+}
+QPushButton[messageTool="true"]:hover { background: #3b3b3b; border-color: #555555; }
+QPushButton[messageTool="true"]:checked {
+    color: #ffe0e2; background: #462b31; border-color: #96545e;
+}
+QPushButton[messageTool="true"]:focus { border-color: #ff9298; }
+QPlainTextEdit#messageOutput {
+    color: #c8c8c8; background: #1d1d1d; border: 1px solid transparent;
+    padding: 5px 15px; font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI";
+    font-size: 12px; selection-background-color: #573237;
+}
+QPlainTextEdit#messageOutput:focus { border-color: #a0444b; }
 

@@ -4,8 +4,15 @@ QWidget {
     font-family: "Segoe UI", "Microsoft YaHei UI";
     font-size: 14px;
 }
-QLabel#productName { color: #ff868c; font-size: 13px; font-weight: 700; }
-QLabel#pageTitle { font-size: 34px; font-weight: 700; }
+QLabel#settingsHint { color: #adb6c4; }
+QDialog#generalSettings QSpinBox, QDialog#generalSettings QComboBox {
+    color: #eef0f4; background: #262b34; border: 1px solid #414955;
+    border-radius: 6px; padding: 6px 10px;
+}
+QDialog#generalSettings QPushButton#saveSettings {
+    background: #912c39; border-color: #b95a65; min-width: 68px;
+}
+QDialog#generalSettings QPushButton#saveSettings:hover { background: #a43845; }
 QFrame#startupSidebar {
     background: #20242b;
     border-right: 1px solid #323842;
@@ -19,6 +26,9 @@ QPushButton, QLineEdit {
 QPushButton:hover { background: #333a46; }
 QPushButton:focus, QLineEdit:focus { border-color: #ff9ca2; }
 QPushButton:disabled { color: #89919d; background: #232730; border-color: #323842; }
+QPushButton#deleteSelectedProjects:enabled { color: #ffd3d7; border-color: #92505c; }
+QPushButton#deleteSelectedProjects:hover:enabled { background: #5a303a; }
+QPushButton#deleteSelectedProjects:focus:enabled { border-color: #ff9ca2; }
 QFrame#startupSidebar QPushButton {
     text-align: left;
     min-height: 26px;
@@ -32,8 +42,28 @@ QPushButton[entry="true"] { min-height: 66px; font-size: 16px; font-weight: 600;
 QPushButton#newProject { background: #912c39; border-color: #c15a65; }
 QPushButton#newProject:hover { background: #a73644; }
 QPushButton#newProject:focus { border-color: #ffb3b7; }
+QDialog#newScanDialog QToolButton {
+    min-height: 108px; padding: 5px 8px;
+    background: #262b34; border: 1px solid #414955; border-radius: 8px;
+}
+QDialog#newScanDialog QToolButton:hover { background: #333a46; }
+QDialog#newScanDialog QToolButton:checked {
+    background: #59353e; border-color: #e37a86;
+}
+QDialog#newScanDialog QToolButton:focus { border-color: #ffb3b7; }
+QDialog#newScanDialog QLabel#scanAlgorithmHint { color: #adb6c4; }
+QDialog#newScanDialog QPushButton#createScan:enabled {
+    background: #912c39; border-color: #c15a65;
+}
+QDialog#newScanDialog QPushButton#createScan:hover:enabled { background: #a73644; }
+QDialog#newScanDialog QPushButton#createScan:focus:enabled { border-color: #ffb3b7; }
 QFrame#libraryPanel, QDialog, QMessageBox { background: #20242b; }
 QFrame#libraryPanel { border: 1px solid #323842; border-radius: 10px; }
+QMenu {
+    color: #eef0f4; background: #262b34; border: 1px solid #454e5d; padding: 5px;
+}
+QMenu::item { padding: 7px 20px 7px 6px; border-radius: 4px; }
+QMenu::item:selected { background: #59353e; }
 QLabel#libraryTitle { font-size: 16px; font-weight: 600; }
 QLabel#emptyLibrary { color: #a9b2bf; }
 QListWidget { background: #20242b; border: 0; outline: 0; }

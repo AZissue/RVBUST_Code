@@ -1,0 +1,52 @@
+QFileDialog#filePicker { background: #20242b; }
+QFileDialog#filePicker QLabel { color: #cfd6e1; }
+QFileDialog#filePicker QLineEdit, QFileDialog#filePicker QComboBox {
+    color: #eef0f4; background: #252a33; border: 1px solid #414955;
+    border-radius: 7px; min-height: 20px; padding: 7px 10px;
+    selection-background-color: #633941;
+}
+QFileDialog#filePicker QComboBox::drop-down {
+    subcontrol-origin: padding; subcontrol-position: top right; width: 28px;
+    border-left: 1px solid #414955;
+}
+QFileDialog#filePicker QComboBox::down-arrow { image: url("FILE_PICKER_ARROW"); width: 16px; height: 16px; }
+QFileDialog#filePicker QLineEdit:focus, QFileDialog#filePicker QComboBox:focus {
+    border-color: #e18590;
+}
+QFileDialog#filePicker QToolButton {
+    color: #eef0f4; background: #272c35; border: 1px solid #414955;
+    border-radius: 7px; min-width: 32px; min-height: 32px; padding: 2px;
+}
+QFileDialog#filePicker QToolButton:hover { background: #353d49; }
+QFileDialog#filePicker QToolButton:checked { background: #54343e; border-color: #9f626d; }
+QFileDialog#filePicker QToolButton:focus { border-color: #e18590; }
+QFileDialog#filePicker QToolButton:disabled { background: #23272e; border-color: #343b46; }
+QFileDialog#filePicker QTreeView, QFileDialog#filePicker QListView {
+    color: #e3e8f0; background: #1a1e25; border: 1px solid #363e4b;
+    border-radius: 7px; outline: 0; show-decoration-selected: 1;
+}
+QFileDialog#filePicker QListView#sidebar { background: #252a32; }
+QFileDialog#filePicker QTreeView::item, QFileDialog#filePicker QListView::item {
+    min-height: 24px; padding: 2px 5px; border: 1px solid transparent;
+}
+QFileDialog#filePicker QTreeView::item:hover, QFileDialog#filePicker QListView::item:hover {
+    background: #292f3a;
+}
+QFileDialog#filePicker QTreeView::item:selected, QFileDialog#filePicker QListView::item:selected {
+    color: #fff2f3; background: #51333d;
+}
+QFileDialog#filePicker QHeaderView { background: #282d36; }
+QFileDialog#filePicker QHeaderView::section {
+    color: #cfd6e1; background: #282d36; border: 0;
+    border-right: 1px solid #363e4b; border-bottom: 1px solid #363e4b; padding: 7px 8px;
+}
+QFileDialog#filePicker QPushButton { min-width: 78px; }
+QFileDialog#filePicker QPushButton#filePickerAccept {
+    color: #fff3f4; background: #912c39; border: 1px solid #b95a65;
+    border-radius: 8px; font-weight: 600;
+}
+QFileDialog#filePicker QPushButton#filePickerAccept:hover { background: #a43845; }
+QFileDialog#filePicker QPushButton#filePickerAccept:focus { border-color: #ffabb2; }
+QFileDialog#filePicker QPushButton#filePickerAccept:disabled {
+    color: #8f97a4; background: #2b3039; border-color: #3e4653;
+}

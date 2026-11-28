@@ -1,3 +1,4 @@
+from PySide6.QtCore import QLibraryInfo, QTranslator
 from PySide6.QtGui import QColor, QPalette, QPen
 from PySide6.QtWidgets import QAbstractButton, QApplication, QProxyStyle, QStyle
 
@@ -11,11 +12,6 @@ class MetrixStyle(QProxyStyle):
             return
         if widget is not None and widget.objectName() == "objectTree":
             state = QStyle.StateFlag
-            if element == QStyle.PrimitiveElement.PE_IndicatorBranch:
-                if option.state & state.State_Children:
-                    glyph = "expand" if option.state & state.State_Open else "collapse"
-                    icon(glyph, 12).paint(painter, option.rect.adjusted(0, 0, -2, 0))
-                return
             if element == QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck:
                 checked = bool(option.state & state.State_On)
                 painter.save()
@@ -31,6 +27,12 @@ class MetrixStyle(QProxyStyle):
 
 
 def configure_ui(app: QApplication) -> None:
+    if app.findChild(QTranslator, "qtChinese") is None:
+        translator = QTranslator(app)
+        translator.setObjectName("qtChinese")
+        directory = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+        if translator.load("qtbase_zh_CN", directory):
+            app.installTranslator(translator)
     app.setStyle(MetrixStyle("Fusion"))
     palette = app.palette()
     role = QPalette.ColorRole
