@@ -6,6 +6,41 @@ if TYPE_CHECKING:
 
 
 GRID_SIZE = 16
+SAMPLE_BATCH_SIZE = 262144
+
+
+def _jittered_indices(lower, upper, offsets, seed):
+    import numpy as np
+
+    # Mix strata and their source ranges with SplitMix64 using unsigned wraparound.
+    value = offsets.astype(np.uint64)
+    value += np.asarray(seed, dtype=np.uint64) * np.uint64(0x9E3779B97F4A7C15)
+    value ^= value >> 30
+    value *= np.uint64(0xBF58476D1CE4E5B9)
+    value ^= value >> 27
+    value *= np.uint64(0x94D049BB133111EB)
+    value ^= value >> 31
+    value %= (upper - lower).astype(np.uint64)
+    return lower + value.astype(np.intp)
+
+
+def _sample_strata(start, stop, available, used, seed):
+    import numpy as np
+
+    strata = np.arange(start, stop + 1)
+    bounds = strata * available // used
+    return _jittered_indices(bounds[:-1], bounds[1:], strata[:-1], seed)
+
+
+def sample_source_indices(available, limit, seed):
+    """Pick one stable source index from each disjoint interval."""
+    import numpy as np
+
+    result = np.empty(limit, dtype=np.intp)
+    for start in range(0, limit, SAMPLE_BATCH_SIZE):
+        stop = min(start + SAMPLE_BATCH_SIZE, limit)
+        result[start:stop] = _sample_strata(start, stop, available, limit, seed)
+    return result
 
 
 @dataclass(frozen=True)
@@ -75,15 +110,27 @@ class SpatialPointIndex:
         total = int(ends[-1])
         if total == len(self.order):
             return self.order
+        if total <= SAMPLE_BATCH_SIZE:
+            blocks = np.repeat(np.arange(len(used)), used)
+            offsets = np.arange(total) - (ends - used)[blocks]
+            tile_starts = starts[blocks]
+            counts, budgets = available[blocks], used[blocks]
+            lower, upper = offsets * counts // budgets, (offsets + 1) * counts // budgets
+            in_tile = _jittered_indices(lower, upper, offsets, tile_starts + len(self.order))
+            return self.order[tile_starts + in_tile]
+
+        # For larger budgets, process one contiguous tile at a time to avoid
+        # expanding per-tile counts and starts into several per-point arrays.
         result = np.empty(total, dtype=self.order.dtype)
-        for start in range(0, total, 262144):
-            stop = min(start + 262144, total)
-            rank = np.arange(start, stop)
-            block = np.searchsorted(ends, rank, side="right")
-            offsets = rank - (ends[block] - used[block])
-            # Sample original indices within each visible tile, keeping RGB aligned.
-            in_tile = (2 * offsets + 1) * available[block] // (2 * used[block])
-            result[start:stop] = self.order[starts[block] + in_tile]
+        for first, count, budget, end in zip(starts, available, used, ends):
+            begin = end - budget
+            if count == budget:
+                result[begin:end] = self.order[first:first + count]
+                continue
+            for start in range(0, budget, SAMPLE_BATCH_SIZE):
+                stop = min(start + SAMPLE_BATCH_SIZE, budget)
+                in_tile = _sample_strata(start, stop, count, budget, first + len(self.order))
+                result[begin + start:begin + stop] = self.order[first + in_tile]
         return result
 
 

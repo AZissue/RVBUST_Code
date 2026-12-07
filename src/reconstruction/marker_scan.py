@@ -2,8 +2,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+from threading import RLock
 from uuid import uuid4
 
+import cv2
 import numpy as np
 
 from src.project.geometry import read_geometry_file
@@ -16,6 +18,10 @@ from .registered_cloud import publish_cloud
 FRAME_NAME = re.compile(r"frame-([0-9]{6,})-[0-9a-f]{8}\.npz")
 CAPTURE_NAME = "capture.npz"
 MESH_NAME = "mesh.stl"
+
+
+def registration_path(path):
+    return path.with_suffix(".registration.json")
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,8 @@ class FrameStore:
     def __init__(self, directory: Path):
         self.directory = directory
         self.result_path = directory / "stitched.ply"
+        self.registration_lock = RLock()
+        self.preview_samples = {}
 
     def records(self):
         return [path for path in self.all_frames() if path.name != CAPTURE_NAME]
@@ -63,10 +71,14 @@ class FrameStore:
             int(FRAME_NAME.fullmatch(self.frame_name(path))[1]), self.frame_name(path)
         ))
 
-    def save(self, image, points, pixels, markers, point_count, warning, *, depth=None, save_mesh=None):
+    def save(self, image, points, pixels, markers, point_count, warning, *, depth=None,
+             save_mesh=None, registration_expected=None, pixel_aligned=True, point_rgb=None,
+             ellipse_2d=None):
         destination = self._write_frame(
             dict(image=image, points=points, pixels=pixels, markers=markers,
-                 point_count=point_count, warning=warning, depth=depth),
+                 point_count=point_count, warning=warning, depth=depth,
+                 registration_expected=registration_expected, pixel_aligned=pixel_aligned,
+                 point_rgb=point_rgb, ellipse_2d=ellipse_2d),
             marker_frame=True, save_mesh=save_mesh,
         )
         return FrameRecord(
@@ -76,15 +88,17 @@ class FrameStore:
             warning,
         )
 
-    def save_capture(self, *, image=None, points=None, depth=None, save_mesh=None):
+    def save_capture(self, *, image=None, points=None, depth=None, save_mesh=None,
+                     registration_expected=None, pixel_aligned=None):
         return self._write_frame(
-            dict(image=image, points=points, depth=depth),
+            dict(image=image, points=points, depth=depth,
+                 registration_expected=registration_expected, pixel_aligned=pixel_aligned),
             marker_frame=False, save_mesh=save_mesh,
         )
 
     def _write_frame(self, arrays, *, marker_frame, save_mesh):
         arrays = {name: value for name, value in arrays.items() if value is not None}
-        if not arrays and save_mesh is None:
+        if not (arrays.keys() - {"registration_expected", "pixel_aligned", "point_rgb"}) and save_mesh is None:
             raise ValueError("相机未返回有效的帧数据。")
         index = max((int(FRAME_NAME.fullmatch(self.frame_name(path))[1])
                      for path in self.all_frames()), default=0) + 1
@@ -107,7 +121,19 @@ def valid_points(points):
     return np.isfinite(points).all(axis=-1) & np.any(points != 0, axis=-1)
 
 
-def capture_record(store, image, points, *, depth=None, save_mesh=None):
+def valid_ellipse(values):
+    """Return fitted image-space axes and angle, if available."""
+    try:
+        width, height, angle = map(float, values)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if width > 0 and height > 0 and np.isfinite((width, height, angle)).all():
+        return width, height, angle
+    return None
+
+
+def capture_record(store, image, points, *, depth=None, save_mesh=None,
+                   registration_expected=None, point_rgb=None):
     image = np.asarray(image)
     points = np.asarray(points, dtype=np.float32)
     if image.ndim not in (2, 3) or points.shape != (*image.shape[:2], 3):
@@ -123,7 +149,15 @@ def capture_record(store, image, points, *, depth=None, save_mesh=None):
         [dot["xyz"] if dot["valid_3d"] else [np.nan] * 3 for dot in detections],
         dtype=float,
     ).reshape(-1, 3)
-    return store.save(image, points, pixels, markers, count, warning, depth=depth, save_mesh=save_mesh)
+    ellipses = [valid_ellipse(dot.get("ellipse_2d")) for dot in detections]
+    if any(ellipses):
+        ellipses = np.asarray([ellipse or (np.nan, np.nan, np.nan) for ellipse in ellipses])
+    else:
+        ellipses = None
+    return store.save(
+        image, points, pixels, markers, count, warning, depth=depth, save_mesh=save_mesh,
+        registration_expected=registration_expected, point_rgb=point_rgb, ellipse_2d=ellipses,
+    )
 
 
 def find_frame_circles(image, points):
@@ -134,7 +168,7 @@ def find_frame_circles(image, points):
     for polarity in ("dark", "light"):
         try:
             dots = detect_circles(image, points, replace(params, polarity=polarity))
-        except ValueError as error:
+        except (ValueError, cv2.error) as error:
             warning = warning or str(error)
             continue
         count = sum(dot["valid_3d"] for dot in dots)
@@ -145,23 +179,15 @@ def find_frame_circles(image, points):
     return best, warning if not best else ""
 
 
-def load_frame_preview(path):
-    with np.load(path, allow_pickle=False) as frame:
-        return (
-            frame["image"],
-            frame["pixels"],
-            np.isfinite(frame["markers"]).all(axis=1),
-            str(frame["warning"]),
-        )
-
-
 def load_offline_frame(image_path, cloud_path):
     import cv2
     import open3d as o3d
 
-    image = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    image = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     if image is None:
         raise ValueError("无法读取原始图像。")
+    if image.ndim == 3 and image.dtype == np.uint16:
+        image = (image >> 8).astype(np.uint8)
     cloud = read_geometry_file(
         cloud_path,
         o3d.io.read_point_cloud,
@@ -169,11 +195,12 @@ def load_offline_frame(image_path, cloud_path):
         remove_infinite_points=False,
     )
     points = np.asarray(cloud.points)
-    if len(points) != image.size:
+    if len(points) != image.shape[0] * image.shape[1]:
         raise ValueError(
             "PLY 必须以毫米为单位，且按行保留与图像逐像素对应的点（含无效点）。"
         )
-    return image, points.reshape(*image.shape, 3)
+    rgb = np.rint(np.asarray(cloud.colors) * 255).astype(np.uint8) if cloud.has_colors() else None
+    return image, points.reshape(*image.shape[:2], 3), rgb
 
 
 def stitch_records(store, paths):

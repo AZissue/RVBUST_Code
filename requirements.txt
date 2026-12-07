@@ -3,3 +3,4 @@ numpy
 open3d
 opencv-python
 scipy
+cadquery-ocp-novtk==7.9.3.1.1

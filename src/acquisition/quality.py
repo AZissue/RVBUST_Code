@@ -49,11 +49,12 @@ def frame_result_from_update(update, index, angle_deg=None):
     if not isinstance(update, LiveUpdate):
         return result
     record = update.record
-    provisional = update.scene is not None and update.scene.provisional
     warning = "；".join(value for value in (
         record.warning, update.alignment_error,
-        "首帧尚未建立有效参考坐标系。" if provisional else "",
     ) if value)
+    rms_mm = update.scene.rms_mm if update.scene is not None else None
+    if update.registration is not None:
+        rms_mm = update.registration.rms_mm
     return FrameResult(
         index=index,
         angle_deg=angle_deg,
@@ -61,7 +62,7 @@ def frame_result_from_update(update, index, angle_deg=None):
         valid_points=valid_count,
         valid_markers=record.valid_markers,
         total_markers=record.total_markers,
-        rms_mm=update.scene.rms_mm if update.scene is not None else None,
+        rms_mm=rms_mm,
         warning=warning,
     )
 

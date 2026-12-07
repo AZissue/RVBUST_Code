@@ -89,6 +89,21 @@ class RvcCameraSessionTest(unittest.TestCase):
             sdk.X1.Destroy.assert_called_once_with(x1)
             sdk.SystemShutdown.assert_called_once()
 
+    def test_gige_discovery_preserves_unreachable_status_without_opening(self):
+        sdk, device = self.make_sdk()
+        device.GetNetworkConfig.return_value = (0, b"192.168.0.205", b"255.255.255.0", b"", 1)
+        with patch.dict("sys.modules", {"PyRVC": sdk}):
+            session = RvcCameraSession()
+            try:
+                _, (camera,) = session.discover()
+                self.assertEqual(camera.ip_address, "192.168.0.205")
+                self.assertEqual(camera.subnet_mask, "255.255.255.0")
+                self.assertEqual(camera.network_status, "设备不可达")
+                sdk.X2.Create.assert_not_called()
+                sdk.X1.Create.assert_not_called()
+            finally:
+                session.shutdown()
+
     def test_firmware_mismatch_preserves_retry_and_does_not_open_camera(self):
         sdk, device = self.make_sdk()
         device.IsFirmwareMatch.return_value = False

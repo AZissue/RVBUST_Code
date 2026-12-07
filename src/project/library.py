@@ -2,13 +2,13 @@ from dataclasses import asdict, dataclass
 import json
 import re
 from pathlib import Path
-from shutil import copyfile
+from shutil import copy2, copyfile
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
 from .geometry import Asset, FORMATS, read_geometry
 from .scan import ScanSettings
-from src.reconstruction.marker_scan import FrameStore, MESH_NAME
+from src.reconstruction.marker_scan import FrameStore, MESH_NAME, registration_path
 
 
 PROJECT_ID = re.compile(r"[0-9a-f]{32}")
@@ -50,6 +50,7 @@ class ProjectLibrary:
         return self._create_package(
             project.name, sample=project.sample, scan=project.scan, asset=asset, copy_preview=True,
             acquisition_source=project.acquisition_directory,
+            measurement_source=project.path.parent if project.acquisition_directory is not None else None,
         )
 
     def import_asset(self, source: Path, kind: str, *, report=None):
@@ -61,6 +62,7 @@ class ProjectLibrary:
 
     def _create_package(
         self, name, *, asset=None, report=None, sample=None, scan=None, copy_preview=False, acquisition_source=None,
+        measurement_source=None,
     ):
         self.directory.mkdir(parents=True, exist_ok=True)
         destination = self.directory / uuid4().hex
@@ -78,7 +80,10 @@ class ProjectLibrary:
                 source = asset.path
                 asset_path = data_directory / f"geometry{source.suffix.lower()}"
                 if report is None:
-                    copyfile(source, asset_path)
+                    if measurement_source is None:
+                        copyfile(source, asset_path)
+                    else:
+                        copy2(source, asset_path)
                 else:
                     copy_import_file(source, asset_path, report)
                     report("正在读取和处理三维数据", -1)
@@ -98,12 +103,23 @@ class ProjectLibrary:
                 store = FrameStore(acquisition_source)
                 frames = store.all_frames()
                 meshes = (frame.with_name(MESH_NAME) for frame in frames if frame.parent != acquisition_source)
-                files = (*frames, *meshes, store.result_path)
+                registrations = (registration_path(frame) for frame in frames)
+                files = (*frames, *meshes, *registrations, store.result_path)
                 for source in files:
                     if source.is_file() and source.resolve() == source:
                         target = acquisition / source.relative_to(acquisition_source)
                         target.parent.mkdir(parents=True, exist_ok=True)
-                        copyfile(source, target)
+                        copy2(source, target)
+            if measurement_source is not None:
+                from .measurements import MeasurementStore
+
+                main_asset_paths = None
+                if asset is not None and asset.path.is_relative_to(measurement_source):
+                    main_asset_paths = (
+                        asset.path.relative_to(measurement_source).as_posix(),
+                        asset_path.relative_to(package).as_posix(),
+                    )
+                MeasurementStore(measurement_source).copy_to(package, main_asset_paths=main_asset_paths)
             self._write_project(package / PROJECT_MANIFEST, json.dumps(data, ensure_ascii=False).encode("utf-8"))
             package.rename(destination)
         return self.load(destination / PROJECT_MANIFEST), geometry

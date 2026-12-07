@@ -31,7 +31,7 @@ class AcquisitionQualityTest(unittest.TestCase):
             np.savez(marker_path, point_count=2000)
             record = FrameRecord(marker_path, 4, 5, "局部警告")
             update = LiveUpdate(
-                record, SimpleNamespace(rms_mm=0.5, provisional=False), "未叠加警告",
+                record, SimpleNamespace(rms_mm=0.5), "未叠加警告",
             )
             marker_result = frame_result_from_update(update, 1, 90)
             self.assertEqual(marker_result.valid_points, 2000)
@@ -41,7 +41,7 @@ class AcquisitionQualityTest(unittest.TestCase):
             self.assertIn("局部警告", marker_result.warning)
             self.assertIn("未叠加警告", marker_result.warning)
 
-    def test_provisional_first_frame_cannot_pass_quality(self):
+    def test_rejected_first_frame_cannot_pass_quality(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / "frame-000001-abcdef12" / "frame-000001-abcdef12.npz"
@@ -49,7 +49,7 @@ class AcquisitionQualityTest(unittest.TestCase):
             np.savez(path, point_count=2000)
             update = LiveUpdate(
                 FrameRecord(path, 5, 5, ""),
-                SimpleNamespace(rms_mm=None, provisional=True),
+                None, "无法建立参考坐标系。",
             )
             frame = frame_result_from_update(update, 0)
             self.assertIn("参考坐标系", frame.warning)

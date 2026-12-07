@@ -10,12 +10,14 @@ import cv2
 import numpy as np
 
 from src.reconstruction.marker_scan import FrameStore, capture_record, stitch_records
-from src.reconstruction.live_stitch import capture_and_append
+from src.reconstruction import live_stitch
+from src.reconstruction.live_stitch import archive_camera_frame, capture_and_append
 
 
-def sample_frame(shift=0, translation=(0, 0, 0)):
+def sample_frame(shift=0, translation=(0, 0, 0), *,
+                 centers=((25, 24), (72, 31), (129, 18), (44, 76), (116, 80))):
     image = np.full((110, 175), 220, np.uint8)
-    for x, y in ((25, 24), (72, 31), (129, 18), (44, 76), (116, 80)):
+    for x, y in centers:
         cv2.circle(image, (x + shift, y), 7, 30, -1)
     y, x = np.indices(image.shape)
     points = np.stack((x - shift, y, np.full_like(x, 450)), axis=-1).astype(np.float32)
@@ -24,10 +26,11 @@ def sample_frame(shift=0, translation=(0, 0, 0)):
 
 
 class MarkerStitchTest(unittest.TestCase):
-    def test_live_stitch_keeps_published_cloud_when_a_frame_cannot_align(self):
+    def test_live_stitch_preserves_historical_cloud_and_restores_committed_poses(self):
         with TemporaryDirectory() as directory:
             store = FrameStore(Path(directory))
             first = capture_and_append(store, *sample_frame())
+            self.assertFalse(store.result_path.exists())
             self.assertEqual(first.scene.frame_count, 1)
             initial_preview = first.scene.preview.positions.copy()
             second = capture_and_append(store, *sample_frame(3, (11, -4, 8)))
@@ -36,7 +39,7 @@ class MarkerStitchTest(unittest.TestCase):
             np.testing.assert_allclose(
                 second.scene.preview.positions[: len(initial_preview)], initial_preview
             )
-            published = store.result_path.read_bytes()
+            published = stitch_records(store, store.records()).path.read_bytes()
             image, points = sample_frame()
             image[:] = 220
             rejected = capture_and_append(store, image, points)
@@ -47,6 +50,12 @@ class MarkerStitchTest(unittest.TestCase):
                 FrameStore(Path(directory)), *sample_frame(1, (5, -2, 0))
             )
             self.assertEqual(resumed.scene.frame_count, 3)
+            registration = resumed.registration
+            self.assertEqual(registration.reference, store.frame_name(second.record.path))
+            np.testing.assert_allclose(registration.camera_to_project[:3, 3], (5, -2, 0), atol=0.01)
+            reopened = live_stitch.restore_live_scene(FrameStore(store.directory))
+            np.testing.assert_allclose(reopened.preview.positions, resumed.scene.preview.positions)
+            self.assertEqual(store.result_path.read_bytes(), published)
 
     def test_recognizes_persisted_frames_and_stitches_in_reference_millimetres(self):
         with TemporaryDirectory() as directory:
@@ -69,15 +78,96 @@ class MarkerStitchTest(unittest.TestCase):
             image, points = sample_frame()
             image[:] = 220
             first = capture_and_append(store, image, points)
-            self.assertTrue(first.scene.provisional)
+            self.assertIsNone(first.scene)
+            self.assertEqual(first.registration.status, "rejected")
+            self.assertIn("无法建立参考帧", first.alignment_error)
             second = capture_and_append(store, *sample_frame())
-            self.assertTrue(second.scene.reference_replaced)
             self.assertEqual(second.scene.frame_count, 1)
-            self.assertFalse(second.scene.provisional)
+            self.assertEqual(second.registration.status, "anchor")
             self.assertEqual(len(store.records()), 2)
             self.assertEqual(
                 capture_and_append(store, *sample_frame()).scene.frame_count, 2
             )
+
+    def test_unaligned_camera_assets_are_saved_with_a_rejection(self):
+        from src.core.rvc_camera import CameraFrame
+
+        with TemporaryDirectory() as directory:
+            store = FrameStore(Path(directory))
+            image, points = sample_frame()
+            for camera_frame, reason in (
+                (CameraFrame(image, points, pixel_aligned=False), "对齐"),
+                (CameraFrame(image[:, :-1], points), "尺寸"),
+                (CameraFrame(image, np.zeros_like(points)), "没有有效点云"),
+            ):
+                with self.subTest(reason=reason):
+                    update = archive_camera_frame(store, camera_frame, align_markers=True)
+                    self.assertEqual(update.registration.status, "rejected")
+                    self.assertIn(reason, update.alignment_error)
+                    with np.load(update.record.path) as frame:
+                        np.testing.assert_array_equal(frame["points"], camera_frame.points)
+            self.assertIsNone(live_stitch.restore_live_scene(store))
+            with self.assertRaisesRegex(ValueError, "未返回有效"):
+                archive_camera_frame(store, CameraFrame(), align_markers=True)
+
+    def test_registration_falls_back_to_older_reference_and_preserves_rotation(self):
+        near = ((20, 20), (47, 38), (23, 68))
+        far = ((78, 22), (145, 33), (110, 93))
+        with TemporaryDirectory() as directory:
+            store = FrameStore(Path(directory))
+            anchor = capture_and_append(store, *sample_frame(centers=near + far))
+            second = capture_and_append(store, *sample_frame(centers=near))
+            self.assertEqual(second.scene.frame_count, 2)
+            image, points = sample_frame(centers=far)
+            rotation = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+            translation = np.array([15, -6, 11])
+            third = capture_and_append(store, image, (points - translation) @ rotation)
+            self.assertEqual(third.registration.reference, store.frame_name(anchor.record.path))
+            np.testing.assert_allclose(third.registration.camera_to_project[:3, :3], rotation, atol=0.01)
+            np.testing.assert_allclose(third.registration.camera_to_project[:3, 3], translation, atol=0.01)
+            self.assertEqual(third.scene.frame_count, 3)
+
+    def test_rms_limit_rejects_a_match_and_records_its_metrics(self):
+        with TemporaryDirectory() as directory:
+            store = FrameStore(Path(directory))
+            capture_and_append(store, *sample_frame())
+            image, points = sample_frame()
+            points[20:29, 21:30, 0] += 0.8
+            update = capture_and_append(store, image, points, max_rms_mm=0.05)
+            self.assertIsNone(update.scene)
+            self.assertEqual(update.registration.status, "rejected")
+            self.assertEqual(update.registration.matches, 5)
+            self.assertGreater(update.registration.rms_mm, 0.05)
+            self.assertEqual(live_stitch.restore_live_scene(store).frame_count, 1)
+
+    def test_failed_pose_commit_leaves_a_viewable_frame_outside_the_reference_chain(self):
+        with TemporaryDirectory() as directory:
+            store = FrameStore(Path(directory))
+            first = capture_and_append(store, *sample_frame())
+            with patch("src.reconstruction.live_stitch.os.replace", side_effect=OSError("写入失败")):
+                pending = capture_and_append(store, *sample_frame(2, (7, 0, 0)))
+            self.assertEqual(pending.registration.status, "pending")
+            self.assertTrue(pending.record.path.is_file())
+            reopened = FrameStore(store.directory)
+            self.assertEqual(live_stitch.restore_live_scene(reopened).frame_count, 1)
+            resumed = capture_and_append(reopened, *sample_frame())
+            self.assertEqual(resumed.registration.reference, store.frame_name(first.record.path))
+
+    def test_imported_scan_retains_its_committed_pose_chain(self):
+        from src.project.library import ProjectLibrary
+        from src.project.scan import ScanSettings
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = ProjectLibrary(root / "source").create("配准工程", scan=ScanSettings("markers"))
+            store = FrameStore(project.acquisition_directory)
+            capture_and_append(store, *sample_frame())
+            latest = capture_and_append(store, *sample_frame(2, (8, 0, 0)))
+            imported, _ = ProjectLibrary(root / "target").import_project(project.path)
+            scene = live_stitch.restore_live_scene(FrameStore(imported.acquisition_directory))
+            self.assertIsNotNone(scene)
+            self.assertEqual(scene.frame_count, 2)
+            np.testing.assert_allclose(scene.preview.positions, latest.scene.preview.positions)
 
     def test_invalid_depth_and_ambiguous_markers_never_publish_a_result(self):
         with TemporaryDirectory() as directory:
@@ -90,8 +180,11 @@ class MarkerStitchTest(unittest.TestCase):
             image[:] = 220
             for x, y in ((25, 25), (75, 25), (25, 75), (75, 75)):
                 cv2.circle(image, (x, y), 7, 30, -1)
-            capture_record(store, image, points)
-            capture_record(store, image, points)
+            first = capture_and_append(store, image, points)
+            second = capture_and_append(store, image, points)
+            self.assertEqual(first.registration.status, "anchor")
+            self.assertEqual(second.registration.status, "rejected")
+            self.assertIn("同等可信", second.alignment_error)
             with self.assertRaisesRegex(ValueError, "同等可信"):
                 stitch_records(store, store.records())
             self.assertFalse(store.result_path.exists())
@@ -167,8 +260,10 @@ class MarkerStitchTest(unittest.TestCase):
                 self.assertIs(window.viewport, preview)
                 self.assertEqual(preview.zoom, 1.6)
                 window.findChild(QAbstractButton, "inspectMarkers").click()
-                wait_for(lambda: window.findChild(QDialog, "markerDialog") is not None)
-                window.findChild(QDialog, "markerDialog").close()
+                wait_for(lambda: window.image_asset == (window.frame_store.records()[-1], "image"))
+                self.assertTrue(window.image_view.markers)
+                self.assertIn("有效三维圆点", window.image_view.summary)
+                self.assertIsNone(window.findChild(QDialog, "markerDialog"))
                 paths = window.frame_store.records()
                 with patch(
                     "src.ui.main_window.choose_stitch_frames", return_value=paths
@@ -183,8 +278,14 @@ class MarkerStitchTest(unittest.TestCase):
             reopened.show()
             self.assertEqual(reopened.scan_frame_group.childCount(), 3)
             reopened.tree.setCurrentItem(reopened.stitched_item)
+            reopened.activate_preview(reopened.stitched_item, force=True)
             wait_for(lambda: reopened.sample_item is reopened.stitched_item)
             self.assertEqual(
                 len(reopened.viewport.points), 3 * len(points.reshape(-1, 3))
             )
+            self.assertIn("参考帧", reopened.scan_frame_group.child(0).text(0))
+            self.assertIn("已配准", reopened.scan_frame_group.child(2).text(0))
+            reopened.tree.setCurrentItem(reopened.live_stitch_item)
+            wait_for(lambda: reopened.sample_item is reopened.live_stitch_item)
+            self.assertEqual(reopened.live_scene.frame_count, 3)
             app.processEvents()

@@ -65,6 +65,9 @@ class GpuPointCloud(QOpenGLWidget):
         self.visibility_buffers = {}
         self.visibility = None
         self.uploaded = 0
+        self.upload_time = 0.0
+        self.roi_frame = None
+        self.frameSwapped.connect(self.report_roi_frame)
         self.program = None
         self.array = None
         self.renderer = ""
@@ -139,34 +142,45 @@ class GpuPointCloud(QOpenGLWidget):
             self.update()
 
     def paintGL(self):
+        self.roi_frame = None
         if self.failure or self.array is None:
             return
         try:
             if self.uploaded < len(self.points):
+                started = perf_counter()
                 self.upload_chunk()
+                self.upload_time += perf_counter() - started
+            camera = self.viewport.camera_key()
             with QPainter(self) as painter:
-                self.viewport.paint_scene(painter, draw_geometry=False, draw_axes=False)
+                self.viewport.paint_scene(painter, draw_geometry=False, draw_axes=False, camera=camera)
                 visibility = self.viewport.point_visibility
                 if (self.uploaded == len(self.points) and self.viewport.sample_visible
                         and (visibility is None or visibility.count > 0)):
                     painter.beginNativePainting()
                     try:
                         if self.benchmark_pending:
-                            self.benchmark_frame()
+                            self.benchmark_frame(camera)
                         else:
-                            self.draw_cloud()
+                            self.draw_cloud(camera)
                     finally:
                         painter.endNativePainting()
-                self.viewport.draw_axes(painter)
-                self.viewport.paint_roi(painter)
+                self.viewport.paint_overlays(painter, camera, show_pivot=self.uploaded == len(self.points))
+            if not self.failure and self.uploaded == len(self.points) and self.viewport.roi is not None:
+                self.roi_frame = self.viewport.roi.pending_frame
         except (MemoryError, RuntimeError) as error:
             self.fail(str(error) or "GPU 点云绘制失败。")
 
-    def benchmark_frame(self):
+    def report_roi_frame(self):
+        roi = self.viewport.roi
+        if (self.roi_frame is not None and self.viewport.gpu_surface is self
+                and roi is not None and roi.pending_frame is self.roi_frame):
+            roi.frame_drawn("GPU")
+
+    def benchmark_frame(self, camera):
         # Measure completed drawing once per candidate without framebuffer readback.
         self.functions.glFinish()
         start = perf_counter()
-        self.draw_cloud()
+        self.draw_cloud(camera)
         self.functions.glFinish()
         elapsed_ms = (perf_counter() - start) * 1000
         if self.failure:
@@ -183,10 +197,10 @@ class GpuPointCloud(QOpenGLWidget):
                 f"{self.renderer} 全量绘制耗时 {elapsed_ms:.1f} ms，超过 {AUTO_FRAME_BUDGET_MS} ms。"
             )
 
-    def draw_cloud(self):
+    def draw_cloud(self, camera):
         self.sync_visibility(self.viewport.point_visibility)
         width, height = self.width(), self.height()
-        (x, y, depth), (cx, cy) = self.projection_rows()
+        (x, y, depth), (cx, cy) = self.projection_rows(camera)
         matrix = QMatrix4x4(
             *x, 2 * cx / width - 1,
             *y, 1 - 2 * cy / height,
@@ -259,8 +273,7 @@ class GpuPointCloud(QOpenGLWidget):
                     raise RuntimeError("无法上传 GPU 点云可见性。")
         self.visibility = visibility
 
-    def projection_rows(self):
-        key = self.viewport.camera_key()
+    def projection_rows(self, key):
         width, height = key[:2]
         rotation, scale, center = camera_projection(*key)
         x, y, depth = zip(*rotation)

@@ -94,6 +94,14 @@ def _pairs(reference, moving, transform, tolerance):
     return np.column_stack((ri, mi)).astype(int)
 
 
+def has_marker_triangle(points, params):
+    return (
+        3 <= len(points) <= 24
+        and not cKDTree(points).query_pairs(1e-6)
+        and bool(_triangles(points, params)[0])
+    )
+
+
 def _opposite_camera_side(reference, transform, tolerance):
     """Detect a planar match that places the two camera origins on opposite sides."""
     center = reference.mean(axis=0)

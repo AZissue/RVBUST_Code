@@ -4,7 +4,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from src.reconstruction.live_stitch import archive_camera_frame
 
-from .plans import AcquisitionPlan
+from .plans import AcquisitionPlan, QualityThresholds
 from .quality import failed_frame_result, frame_result_from_update
 
 
@@ -27,6 +27,7 @@ class AcquisitionController(QObject):
         self.state = "idle"
         self.session = None
         self.error = ""
+        self.manual_single = False
         self._plan = None
         self._next_index = 0
         self._phase = "idle"
@@ -45,10 +46,11 @@ class AcquisitionController(QObject):
         if self.turntable is not None:
             self.turntable.move_finished.connect(self._move_finished)
 
-    def capture_single(self):
-        return self.start(AcquisitionPlan.timed(frame_count=1, interval_s=0))
+    def capture_single(self, thresholds=QualityThresholds()):
+        plan = AcquisitionPlan.timed(frame_count=1, interval_s=0, thresholds=thresholds)
+        return self.start(plan, manual_single=True)
 
-    def start(self, plan):
+    def start(self, plan, *, manual_single=False):
         if self.state in ("running", "paused", "stopping") or self.camera_connection.operation is not None:
             self.error = "已有采集或相机操作正在进行。"
             return False
@@ -71,6 +73,7 @@ class AcquisitionController(QObject):
         self._generation += 1
         self._timer.stop()
         self._plan = plan
+        self.manual_single = manual_single
         self.session = session
         self._next_index = 0
         self._pause_requested = self._stop_requested = self._resume_wait = False
@@ -242,6 +245,7 @@ class AcquisitionController(QObject):
         self._phase = "capturing"
         accepted = self.camera_connection.capture(partial(
             archive_camera_frame, self.frame_store, align_markers=self.align_markers,
+            max_rms_mm=self._plan.thresholds.max_rms_mm,
         ))
         if accepted is False:
             self._capture_finished(None, "相机正忙，当前采集请求未被接受。")

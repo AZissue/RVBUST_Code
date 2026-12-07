@@ -14,7 +14,7 @@ import numpy as np
 from PySide6.QtCore import QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QApplication, QAbstractButton, QDialog, QDialogButtonBox, QTableWidget,
+    QApplication, QAbstractButton, QDialog, QDialogButtonBox, QMessageBox, QTableWidget,
 )
 
 from src.acquisition.quality import evaluate_session
@@ -165,11 +165,48 @@ class AcquisitionUiTest(unittest.TestCase):
                 self.wait_for(lambda: len(window.image_view.markers) == 5)
                 single.click()
                 self.wait_for(lambda: "模拟 3D 取图失败" in window.message_output.toPlainText())
+                dialog = window.findChild(QMessageBox, "singleCaptureFailure")
+                self.assertIsNotNone(dialog)
+                dialog.close()
                 self.wait_for(lambda: len(window.image_view.markers) == 5)
                 self.assertEqual(len(window.frame_store.all_frames()), 1)
                 preview.click()
                 self.assertTrue(window.image_view.picture.isNull())
                 self.wait_for(lambda: window.camera_connection.operation is None)
+
+    def test_manual_shot_displays_rejected_frame_and_allows_retake(self):
+        with TemporaryDirectory() as directory:
+            window = self.make_window(Path(directory))
+            image, points = sample_frame()
+            blank = np.full_like(image, 220)
+            depth = np.full(image.shape, 450, dtype=np.float32)
+            single = window.findChild(QAbstractButton, "previewCapture3d")
+            with patch.object(window.camera_connection._session, "capture_assets", side_effect=[
+                CameraFrame(points=np.zeros_like(points), depth=depth),
+                CameraFrame(image, points), CameraFrame(blank, points),
+            ]), patch.object(QMessageBox, "warning") as asset_warning:
+                single.click()
+                self.wait_for(lambda: window.findChild(QMessageBox, "singleCaptureFailure") is not None)
+                dialog = window.findChild(QMessageBox, "singleCaptureFailure")
+                frame = window.scan_frame_group.child(0)
+                self.assertIn("配准失败", frame.text(0))
+                self.assertIn("无法建立参考帧", dialog.text())
+                next(button for button in dialog.buttons() if button.text() == "查看本帧").click()
+                self.wait_for(lambda: window.scan_task is None)
+                asset_warning.assert_not_called()
+                self.assertFalse(window.image_view.picture.isNull())
+                self.wait_for(single.isEnabled)
+                single.click()
+                self.wait_for(lambda: window.live_scene is not None)
+                self.assertIn("参考帧", window.scan_frame_group.child(1).text(0))
+                scene = window.live_scene
+                single.click()
+                self.wait_for(lambda: window.findChild(QMessageBox, "singleCaptureFailure") is not None)
+                dialog = window.findChild(QMessageBox, "singleCaptureFailure")
+                self.assertIs(window.live_scene, scene)
+                self.assertIs(window.sample_item, window.live_stitch_item)
+                next(button for button in dialog.buttons() if button.text() == "继续／补拍").click()
+                self.wait_for(single.isEnabled)
 
     def test_close_waits_for_2d_and_releases_only_once(self):
         with TemporaryDirectory() as directory:

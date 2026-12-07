@@ -49,7 +49,7 @@ class FrameArchiveTest(unittest.TestCase):
 
     def test_workbench_archives_camera_frames_and_previews_all_asset_types(self):
         import open3d as o3d
-        from PySide6.QtCore import QThreadPool
+        from PySide6.QtCore import QThreadPool, Qt
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication, QAbstractButton
         from src.ui.main_window import MainWindow
@@ -99,7 +99,8 @@ class FrameArchiveTest(unittest.TestCase):
             self.assertEqual(second.childCount(), 1)
             self.assertEqual(window.image_view.picture.pixelColor(0, 0).red(), 42)
             window.tree.setCurrentItem(first.child(0))
-            wait_for(lambda: window.scan_task is None)
+            first.child(0).setCheckState(0, Qt.CheckState.Checked)
+            wait_for(lambda: not window.project_scene.pending)
             self.assertEqual(len(window.viewport.points), 3)
             viewport = window.viewport
             window.view_buttons["2d"].click()
@@ -113,8 +114,10 @@ class FrameArchiveTest(unittest.TestCase):
             self.assertEqual(window.image_view.picture.pixelColor(0, 0).red(), 0)
             self.assertNotEqual(window.image_view.picture.pixelColor(1, 0).rgb(), 0xff000000)
             window.tree.setCurrentItem(first.child(3))
-            wait_for(lambda: window.scan_task is None)
+            first.child(3).setCheckState(0, Qt.CheckState.Checked)
+            wait_for(lambda: not window.project_scene.pending)
             self.assertEqual(len(window.viewport.faces), 1)
+            self.assertEqual(len(window.viewport.overlay_layers), 2)
             reopened = MainWindow(library.load(project.path))
             self.addCleanup(reopened.close)
             self.assertEqual(reopened.scan_frame_group.child(0).childCount(), 4)

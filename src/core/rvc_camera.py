@@ -1,9 +1,11 @@
 from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from typing import Callable
 
 import numpy as np
+
+from .gige_network import StaticNetwork, validate_static_network
 
 
 @dataclass(frozen=True)
@@ -13,6 +15,28 @@ class CameraInfo:
     transport: str
     modes: tuple[str, ...]
     extra_color: bool = False
+    ip_address: str = ""
+    subnet_mask: str = ""
+    network_status: str = ""
+    gateway: str = ""
+    network_mode: int | None = None
+    network_code: int | None = None
+
+    @property
+    def network_config(self):
+        return self.network_mode, self.ip_address, self.subnet_mask, self.gateway
+
+    def describe_network(self):
+        mode = {0: "DHCP", 1: "静态"}.get(self.network_mode, "模式未知")
+        return f"{mode} · {self.ip_address or '—'} / {self.subnet_mask or '—'} · 网关 {self.gateway or '—'}"
+
+
+@dataclass(frozen=True)
+class NetworkUpdate:
+    devices: list[CameraInfo] | None
+    current: CameraInfo | None
+    error: str | None
+    audit: str
 
 
 @dataclass(frozen=True)
@@ -34,6 +58,23 @@ def device_text(value):
     if isinstance(value, bytes):
         value = value.decode("utf-8", errors="replace")
     return str(value or "").split("\0", 1)[0].strip()
+
+
+def gige_network_details(sdk, device):
+    # The status is the final output of GetNetworkConfig. Discovery never opens a handle.
+    try:
+        mode, address, mask, gateway, status = device.GetNetworkConfig(
+            sdk.NetworkDevice.NetworkDevice_LightMachine
+        )
+        mode, status = int(mode), int(status)
+    except Exception:
+        # Some SDK versions or devices cannot read this optional metadata.
+        return "", "", "未能读取网络状态"
+    descriptions = {0: "网络正常", 1: "设备不可达", 2: "设备被占用", 3: "IP 地址冲突"}
+    return (
+        device_text(address), device_text(mask), descriptions.get(status, f"未知状态（{status}）"),
+        device_text(gateway), mode, status,
+    )
 
 
 class RvcCameraSession:
@@ -72,14 +113,84 @@ class RvcCameraSession:
             transport = str(info.type).rsplit("_", 1)[-1]
             transport = {"GIGE": "GigE", "USB": "USB"}.get(transport.upper(), "未知")
             modes = tuple(mode for mode in ("X2", "X1") if getattr(info, f"support_{mode.lower()}", False))
+            network = gige_network_details(sdk, device) if transport == "GigE" else ("", "", "")
             yield device, CameraInfo(
                 device_text(info.name) or "RVC 相机", serial, transport, modes,
-                bool(getattr(info, "support_extra", False)),
+                bool(getattr(info, "support_extra", False)), *network,
             )
 
     def discover(self):
         sdk = self.initialize()
         return device_text(sdk.GetVersion()), [info for _, info in self.devices(sdk)]
+
+    def configure_static_network(self, confirmed, target, local_addresses, *, report):
+        devices = None
+        current = None
+        error = None
+        try:
+            if self.camera is not None:
+                raise RuntimeError("请先断开已连接的相机。")
+            target = validate_static_network(target.address, target.mask, target.gateway, local_addresses())
+            sdk = self.initialize()
+            device, current, devices = self._network_device(sdk, confirmed.serial)
+            if not self._same_gige_camera(current, confirmed):
+                raise RuntimeError("无法唯一匹配所选 GigE 相机，或型号已变化。请刷新设备。")
+            if current.network_code not in (0, 1, 3):
+                raise RuntimeError(f"无法修改地址。{current.network_status}")
+            if current.network_config != confirmed.network_config:
+                raise RuntimeError("相机原配置已变化。请核对更新后的原配置并重新确认。")
+            mode = sdk.NetworkType.NetworkType_STATIC
+            if not device.SetNetworkConfig(
+                sdk.NetworkDevice.NetworkDevice_LightMachine, mode, target.address, target.mask, target.gateway,
+            ):
+                raise RuntimeError(f"写入失败。{device_text(sdk.GetLastErrorMessage()) or 'SDK 拒绝配置'}")
+        except Exception as failure:
+            error = str(failure) or type(failure).__name__
+        else:
+            current, devices, error = self._verify_static_network(sdk, confirmed, target, int(mode), devices, report)
+
+        actual = current.describe_network() if current is not None else "未读取"
+        audit = (
+            f"GigE 地址配置 · {confirmed.model} · {confirmed.serial} · 原配置 {confirmed.describe_network()} · "
+            f"请求 静态 · {target.describe()} · 设备读数 {actual} · {error or '配置已核实'}"
+        )
+        return NetworkUpdate(devices, current, error, audit)
+
+    def _network_device(self, sdk, serial):
+        entries = list(self.devices(sdk))
+        matches = [(device, info) for device, info in entries if info.serial == serial]
+        device, current = matches[0] if len(matches) == 1 else (None, None)
+        return device, current, [info for _, info in entries]
+
+    @staticmethod
+    def _same_gige_camera(current, confirmed):
+        return current is not None and current.transport == confirmed.transport == "GigE" and current.model == confirmed.model
+
+    def _verify_static_network(self, sdk, confirmed, target, mode, devices, report):
+        deadline = monotonic() + 5
+        current = None
+        detail = "设备未重新出现"
+        while True:
+            try:
+                _, current, devices = self._network_device(sdk, confirmed.serial)
+            except Exception as failure:
+                current = None
+                detail = f"重枚举失败。{failure}"
+            else:
+                if current is None:
+                    detail = "未能唯一找到原序列号"
+                elif not self._same_gige_camera(current, confirmed):
+                    return None, devices, "配置未核实。该序列号的设备身份已变化。"
+                else:
+                    actual = StaticNetwork(current.ip_address, current.subnet_mask, current.gateway or "0.0.0.0")
+                    if current.network_mode == mode and actual == target:
+                        return current, devices, None
+                    detail = f"读回与请求不一致。{current.describe_network()}"
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return current, devices, f"配置未核实。{detail}。请刷新设备查看当前配置。"
+            report("等待设备重新出现…" if current is None else "正在读回并核实配置…", 0)
+            sleep(min(0.25, remaining))
 
     def connect(self, serial):
         sdk = self.initialize()

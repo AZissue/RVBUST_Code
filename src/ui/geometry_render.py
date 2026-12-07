@@ -128,6 +128,7 @@ def render_geometry(
     faces, points, width, height, rotation=DEFAULT_ROTATION, zoom=1.0,
     pan=(0, 0), pivot=(0, 0, 0), *, cancelled=None, progress=None, point_limit=None, point_cache=None,
     point_visibility=None,
+    patch_start=None,
 ):
     import numpy as np
 
@@ -170,9 +171,12 @@ def render_geometry(
                 return None
             indices = order[start:start + 256]
             polygons = screen[faces.triangles[indices]].tolist()
-            for (a, b, c), shade in zip(polygons, shades[indices].tolist()):
+            face_shades = shades[indices]
+            if patch_start is not None:
+                face_shades[indices >= patch_start] = -1
+            for (a, b, c), shade in zip(polygons, face_shades.tolist()):
                 if shade != last_shade:
-                    painter.setBrush(colors[shade])
+                    painter.setBrush(QColor("#74d2f5") if shade < 0 else colors[shade])
                     last_shade = shade
                 painter.drawPolygon(QPolygonF([QPointF(*a), QPointF(*b), QPointF(*c)]))
             if progress is not None:

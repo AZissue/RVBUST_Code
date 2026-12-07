@@ -530,16 +530,16 @@ class ProjectStartupTest(unittest.TestCase):
         self.assertTrue(scan_group.isExpanded())
         workbench.findChild(QAbstractButton, "stageEditing").click()
         self.assertFalse(scan_action.isVisible())
-        for name in ("cropPointCloud", "filterPointCloud", "buildMesh", "removeMeshFragments", "fillMeshHoles"):
+        for name in ("cleanPointCloudOverlap", "filterPointCloud", "buildMesh", "removeMeshFragments", "fillMeshHoles"):
             button = workbench.findChild(QAbstractButton, name)
             self.assertTrue(button.isVisible())
             self.assertFalse(button.isEnabled())
 
         requests = []
         workbench.stage_tool_requested.connect(requests.append)
-        workbench.set_stage_tool_available("cropPointCloud", True)
-        workbench.findChild(QAbstractButton, "cropPointCloud").click()
-        self.assertEqual(requests, ["cropPointCloud"])
+        workbench.set_stage_tool_available("cleanPointCloudOverlap", True)
+        workbench.findChild(QAbstractButton, "cleanPointCloudOverlap").click()
+        self.assertEqual(requests, ["cleanPointCloudOverlap"])
 
         workbench.findChild(QAbstractButton, "stageReport").click()
         self.assertFalse(scan_action.isVisible())
@@ -574,7 +574,8 @@ class ProjectStartupTest(unittest.TestCase):
                     button.click()
                 self.assertIn(file_filter, picker.call_args.args[2])
                 self.assertFalse(button.isEnabled())
-                with patch("src.ui.main_window.QMessageBox.warning") as warning:
+                with (patch("src.ui.main_window.QMessageBox.warning") as warning,
+                      patch.object(workbench.project_scene, "allow", return_value=True)):
                     self.wait_for(button.isEnabled)
                     warning.assert_not_called()
                 self.assertEqual(group.childCount(), 1)
@@ -587,12 +588,18 @@ class ProjectStartupTest(unittest.TestCase):
             self.assertEqual(len(workbench.viewport.points), 3)
             self.assertTrue(workbench.viewport.isVisible())
             scans.child(0).setCheckState(0, Qt.CheckState.Unchecked)
-            self.assertFalse(workbench.viewport.sample_visible)
+            self.assertTrue(workbench.viewport.sample_visible)
+            self.assertEqual(len(workbench.viewport.faces), 1)
             reference.child(0).setCheckState(0, Qt.CheckState.Checked)
             self.assertTrue(workbench.viewport.sample_visible)
             self.assertEqual(len(workbench.viewport.faces), 1)
             tree.setCurrentItem(scans.child(0))
             self.assertEqual(reference.child(0).text(0), model_path.name)
+            self.assertEqual(scans.child(0).checkState(0), Qt.CheckState.Unchecked)
+            self.assertEqual(len(workbench.viewport.faces), 1)
+            reference.child(0).setCheckState(0, Qt.CheckState.Unchecked)
+            self.assertFalse(workbench.viewport.sample_visible)
+            workbench.activate_preview(scans.child(0), force=True)
 
             cloud_button = workbench.findChild(QAbstractButton, "testImportPointCloud")
             with patch("src.ui.main_window.pick_file", return_value=None):

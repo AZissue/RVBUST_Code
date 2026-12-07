@@ -1,4 +1,4 @@
-from ctypes import POINTER, Structure, byref, c_ulonglong, sizeof, wintypes
+from ctypes import POINTER, Structure, byref, c_size_t, c_ulonglong, sizeof, wintypes
 import sys
 
 
@@ -16,10 +16,19 @@ class MemoryStatus(Structure):
     ]
 
 
+class PerformanceInformation(Structure):
+    _fields_ = [("size", wintypes.DWORD)] + [
+        (name, c_size_t) for name in (
+            "commit_total", "commit_limit", "commit_peak", "physical_total", "physical_available",
+            "system_cache", "kernel_total", "kernel_paged", "kernel_nonpaged", "page_size",
+        )
+    ] + [(name, wintypes.DWORD) for name in ("handles", "processes", "threads")]
+
+
 class SystemResourceSampler:
     def __init__(self):
         self._previous_times = None
-        self._system_times = self._memory_status = None
+        self._system_times = self._memory_status = self._performance_info = None
         if sys.platform != "win32":
             return
 
@@ -32,15 +41,33 @@ class SystemResourceSampler:
         self._memory_status = kernel.GlobalMemoryStatusEx
         self._memory_status.argtypes = (POINTER(MemoryStatus),)
         self._memory_status.restype = wintypes.BOOL
+        self._performance_info = WinDLL("psapi").GetPerformanceInfo
+        self._performance_info.argtypes = (POINTER(PerformanceInformation), wintypes.DWORD)
+        self._performance_info.restype = wintypes.BOOL
 
     def reset(self):
         self._previous_times = None
 
+    def available_memory_bytes(self) -> int | None:
+        memory = self._read_memory()
+        return memory.available_physical if memory is not None else None
+
+    def memory_headroom_bytes(self) -> tuple[int, int] | None:
+        info = PerformanceInformation(size=sizeof(PerformanceInformation))
+        if self._performance_info is None or not self._performance_info(byref(info), info.size):
+            return None
+        return (info.physical_available * info.page_size,
+                max(0, info.commit_limit - info.commit_total) * info.page_size)
+
+    def _read_memory(self):
+        memory = MemoryStatus(length=sizeof(MemoryStatus))
+        return memory if self._memory_status is not None and self._memory_status(byref(memory)) else None
+
     def sample(self) -> tuple[int | None, int | None]:
         if self._system_times is None:
             return None, None
-        memory = MemoryStatus(length=sizeof(MemoryStatus))
-        memory_usage = memory.load if self._memory_status(byref(memory)) else None
+        memory = self._read_memory()
+        memory_usage = memory.load if memory is not None else None
         return self._sample_cpu(), memory_usage
 
     def _sample_cpu(self):

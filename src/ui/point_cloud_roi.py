@@ -19,17 +19,28 @@ ROI_BATCH_SIZE = 262144
 ROI_MODE_NAMES = {"rectangle": "矩形选择", "polygon": "多边形选择", "lasso": "套索选择"}
 
 
-def roi_batches(cloud, rotation, scale, center, low, high):
+def roi_batches(cloud, rotation, scale, center, low, high, *, metrics=None):
     index = cloud.spatial_index
     if index is not None:
         tiles, _ = index.visible_tiles(len(index.counts), rotation, scale, center, (*low, *high))
+        if metrics is not None:
+            metrics["tiles"] = len(tiles)
         # Broad selections are faster with a sequential pass over the original point array.
         if index.counts[tiles].sum() * 3 < len(cloud):
+            pending = []
+            count = 0
             for tile in tiles:
                 start = index.starts[tile]
                 stop = start + index.counts[tile]
                 for offset in range(start, stop, ROI_BATCH_SIZE):
-                    yield index.order[offset:min(offset + ROI_BATCH_SIZE, stop)]
+                    part = index.order[offset:min(offset + ROI_BATCH_SIZE, stop)]
+                    if count + len(part) > ROI_BATCH_SIZE:
+                        yield pending[0] if len(pending) == 1 else np.concatenate(pending)
+                        pending, count = [], 0
+                    pending.append(part)
+                    count += len(part)
+            if pending:
+                yield pending[0] if len(pending) == 1 else np.concatenate(pending)
             return
     for start in range(0, len(cloud), ROI_BATCH_SIZE):
         yield slice(start, start + ROI_BATCH_SIZE)
@@ -70,7 +81,7 @@ def polygon_membership(x, y, edges, edge_y_min, edge_y_max):
     return result
 
 
-def projected_roi(cloud, camera, vertices, *, rectangle=False):
+def projected_roi(cloud, camera, vertices, *, rectangle=False, metrics=None):
     rotation, scale, center = camera_projection(*camera)
     matrix = np.asarray(rotation)[:, :2] * scale
     vertices = np.asarray(vertices)
@@ -84,24 +95,40 @@ def projected_roi(cloud, camera, vertices, *, rectangle=False):
         edges = list(zip(edge_starts, edge_ends))
         edge_y_min = np.minimum(edge_starts[:, 1], edge_ends[:, 1])
         edge_y_max = np.maximum(edge_starts[:, 1], edge_ends[:, 1])
-    for batch in roi_batches(cloud, rotation, scale, center, low, high):
+    candidate_time = projection_time = polygon_time = 0.0
+    candidates_count = batches = 0
+    previous = perf_counter()
+    for batch in roi_batches(cloud, rotation, scale, center, low, high, metrics=metrics):
+        started = perf_counter()
+        candidate_time += started - previous
         points = cloud.positions[batch]
+        candidates_count += len(points)
+        batches += 1
         x = np.einsum("ij,j->i", points, matrix[:, 0]) + center[0]
         y = np.einsum("ij,j->i", points, matrix[:, 1]) + center[1]
         bounds = (x >= low[0]) & (x <= high[0]) & (y >= low[1]) & (y <= high[1])
         if rectangle:
             mask[batch] = bounds
-            continue
-        candidates = np.flatnonzero(bounds)
-        if not len(candidates):
-            continue
-        indices = batch.start + candidates if isinstance(batch, slice) else batch[candidates]
-        mask[indices] = polygon_membership(x[candidates], y[candidates], edges, edge_y_min, edge_y_max)
+            previous = perf_counter()
+            projection_time += previous - started
+        else:
+            candidates = np.flatnonzero(bounds)
+            projected = perf_counter()
+            projection_time += projected - started
+            if len(candidates):
+                indices = batch.start + candidates if isinstance(batch, slice) else batch[candidates]
+                mask[indices] = polygon_membership(x[candidates], y[candidates], edges, edge_y_min, edge_y_max)
+            previous = perf_counter()
+            polygon_time += previous - projected
+    if metrics is not None:
+        metrics.update(batches=batches, candidates=candidates_count, collect=candidate_time + perf_counter() - previous,
+                       projection=projection_time, polygon=polygon_time)
     return mask
 
 
-def selection_details(cloud, visibility, operation):
+def selection_details(cloud, visibility, operation, *, metrics=None):
     selection = operation()
+    started = perf_counter()
     if visibility is not None:
         np.logical_and(selection, visibility.mask, out=selection)
     count = int(np.count_nonzero(selection))
@@ -115,19 +142,28 @@ def selection_details(cloud, visibility, operation):
             highlights.append(start + indices[(-offset) % stride::stride])
             offset += len(indices)
         highlight = cloud.positions[np.concatenate(highlights)]
+    if metrics is not None:
+        metrics["highlight"] = perf_counter() - started
     return selection, count, highlight
 
 
 def timed_operation(operation):
     started = perf_counter()
-    return operation(), perf_counter() - started
+    return operation(), started, perf_counter() - started
 
 
-def cropped_cloud(cloud, selection):
+def cropped_cloud(cloud, selection, *, metrics=None):
+    started = perf_counter()
     result = cloud.subset(selection)
+    rows = np.flatnonzero(selection) if cloud.source_rows is None else cloud.source_rows[selection]
+    copied = perf_counter()
     if len(result) >= SPATIAL_PREVIEW_MIN_POINTS:
         index = SpatialPointIndex.build(result.positions)
-        result = PointCloud(result.positions, result.argb, index)
+    else:
+        index = None
+    result = PointCloud(result.positions, result.argb, index, rows, cloud.source_revision, cloud.transform)
+    if metrics is not None:
+        metrics.update(copy=copied - started, index=perf_counter() - copied)
     return result
 
 
@@ -145,6 +181,12 @@ class RoiHistory:
     @property
     def state(self):
         return self.current, self.visibility
+
+    def processing_rows(self):
+        rows = self.current.source_rows
+        if self.visibility is None:
+            return rows
+        return np.flatnonzero(self.visibility.mask) if rows is None else rows[self.visibility.mask]
 
 
 class PointCloudRoi(QObject):
@@ -165,10 +207,12 @@ class PointCloudRoi(QObject):
         self.highlight_polygon = None
         self.task = None
         self.status = ""
+        self.pending_frame = None
         viewport.installEventFilter(self)
         viewport.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
 
     def set_mode(self, mode):
+        self.viewport.cancel_navigation()
         self.mode = mode
         self.cancel_path()
         self.viewport.setMouseTracking(mode == "polygon")
@@ -181,6 +225,7 @@ class PointCloudRoi(QObject):
         self.viewport.update_view()
 
     def set_selection(self, selection):
+        self.pending_frame = None
         self.selection, self.selection_count, self.highlight = (None, 0, None) if selection is None else selection
         self.highlight_camera = self.highlight_polygon = None
         self.viewport.update_view()
@@ -192,17 +237,22 @@ class PointCloudRoi(QObject):
         operation = partial(np.ones, len(cloud), dtype=bool) if self.selection is None else partial(np.logical_not, self.selection)
         self.start_selection("反选", operation)
 
-    def start_selection(self, name, operation, *, vertex_count=None):
+    def start_selection(self, name, operation, *, vertex_count=None, metrics=None, started=None):
         cloud, visibility = self.history.state
         self.start(
-            name, partial(selection_details, cloud, visibility, operation), self.finish_selection,
-            vertex_count=vertex_count,
+            name, partial(selection_details, cloud, visibility, operation, metrics=metrics),
+            self.finish_selection, vertex_count=vertex_count, metrics=metrics, started=started,
         )
 
-    def start(self, name, operation, finished, *, vertex_count=None):
+    def start(self, name, operation, finished, *, vertex_count=None, metrics=None, started=None):
+        if self.task is not None:
+            return
+        self.pending_frame = None
+        self.operation_state = self.history.state
+        self.operation_metrics = {} if metrics is None else metrics
         self.status = f"正在{name}…"
         self.operation_name = name
-        self.operation_started = perf_counter()
+        self.operation_started = perf_counter() if started is None else started
         self.operation_points = self.history.visible_count
         self.operation_vertices = vertex_count
         self.task = BackgroundTask(partial(timed_operation, operation))
@@ -210,42 +260,86 @@ class PointCloudRoi(QObject):
         QThreadPool.globalInstance().start(self.task)
         self.changed.emit()
 
-    def log_timing(self, name, started, points, result, *, worker_time=None, error=None, vertex_count=None):
+    def log_timing(self, name, started, points, result, *, worker=None, error=None, vertex_count=None, details=""):
         total_ms = (perf_counter() - started) * 1000
-        worker = f"，后台 {worker_time * 1000:.1f} ms" if worker_time is not None else ""
+        background = ""
+        if worker is not None:
+            worker_started, worker_time = worker
+            background = f" · 排队 {(worker_started - started) * 1000:.1f} ms · 后台 {worker_time * 1000:.1f} ms"
         vertices = f" · 轨迹 {vertex_count:,} 顶点" if vertex_count is not None else ""
         self.notification.emit(
-            f"ROI {name} · 输入 {points:,} 点{vertices} · {result} · 总耗时 {total_ms:.1f} ms{worker}",
+            f"ROI {name} · 输入 {points:,} 点{vertices} · {result} · 提交 {total_ms:.1f} ms{background}{details}",
             "error" if error else "info",
         )
 
-    def log_operation(self, result, *, worker_time=None, error=None):
+    def log_operation(self, result, *, worker=None, error=None):
+        stats = self.operation_metrics
+        details = ""
+        if "batches" in stats:
+            tiles = f"{stats['tiles']:,}" if "tiles" in stats else "无索引"
+            details = f" · 候选块 {tiles} · 候选点 {stats['candidates']:,} · {stats['batches']:,} 批"
+        for key, label in (("collect", "收集"), ("projection", "投影与粗筛"), ("polygon", "精确判定"),
+                           ("highlight", "掩码与高亮"), ("copy", "复制"), ("index", "索引"), ("view", "视口接管")):
+            if key in stats:
+                details += f" · {label} {stats[key] * 1000:.1f} ms"
         self.log_timing(
             self.operation_name, self.operation_started, self.operation_points, result,
-            worker_time=worker_time, error=error, vertex_count=self.operation_vertices,
+            worker=worker, error=error, vertex_count=self.operation_vertices, details=details,
+        )
+
+    def track_frame(self, name, started):
+        surface = self.viewport.gpu_surface
+        self.pending_frame = name, started, perf_counter(), surface, getattr(surface, "upload_time", 0.0)
+
+    def frame_drawn(self, backend):
+        if self.pending_frame is None:
+            return
+        name, started, submitted, surface, previous_upload = self.pending_frame
+        self.pending_frame = None
+        painted = perf_counter()
+        upload = ""
+        if backend == "GPU" and surface is self.viewport.gpu_surface and surface is not None:
+            upload = f" · 点缓冲上传 {(surface.upload_time - previous_upload) * 1000:.1f} ms"
+        self.notification.emit(
+            f"ROI {name} · {backend} 首帧 {(painted - started) * 1000:.1f} ms"
+            f" · 提交到首帧 {(painted - submitted) * 1000:.1f} ms{upload}", "info",
+        )
+
+    def operation_is_current(self):
+        cloud, visibility = self.operation_state
+        return (
+            self.viewport.roi is self and self.history.current is cloud
+            and self.history.visibility is visibility and self.viewport.points is cloud
         )
 
     def finish_selection(self, result, error):
         self.task = None
+        if not self.operation_is_current():
+            self.status = ""
+            self.changed.emit()
+            return
         self.status = f"选区计算失败：{error}" if error else ""
         if error is None:
-            selection, worker_time = result
+            selection, *worker = result
             self.set_selection(selection)
-            self.log_operation(f"选中 {self.selection_count:,} 点", worker_time=worker_time)
+            self.track_frame(self.operation_name, self.operation_started)
+            self.log_operation(f"选中 {self.selection_count:,} 点", worker=worker)
         else:
             self.changed.emit()
             self.log_operation(f"失败（{error}）", error=error)
 
     def apply(self, keep):
+        started = perf_counter()
         if not self.selection_count or (keep and self.selection_count == self.history.visible_count):
             return
         self.cancel_path()
         if keep:
-            operation = partial(cropped_cloud, self.history.current, self.selection)
-            self.start("裁剪", operation, self.finish_crop)
+            metrics = {}
+            operation = partial(cropped_cloud, self.history.current, self.selection, metrics=metrics)
+            self.start("裁剪", operation, self.finish_crop, metrics=metrics, started=started)
         else:
             operation = partial(PointVisibility.erase, self.selection, self.selection_count, self.history.visibility)
-            self.start("显示擦除", operation, self.finish_erase)
+            self.start("显示擦除", operation, self.finish_erase, started=started)
 
     def finish_crop(self, result, error):
         self.finish_edit(result, error, crop=True)
@@ -255,17 +349,24 @@ class PointCloudRoi(QObject):
 
     def finish_edit(self, result, error, *, crop):
         self.task = None
+        if not self.operation_is_current():
+            self.status = ""
+            self.changed.emit()
+            return
         self.status = f"点云编辑失败：{error}" if error else ""
         if error is not None:
             self.changed.emit()
             self.log_operation(f"失败（{error}）", error=error)
             return
-        edited, worker_time = result
+        edited, *worker = result
         state = (edited, None) if crop else (self.history.current, edited)
         self.history.undo.append(self.history.state)
         self.history.redo.clear()
+        started = perf_counter()
         self.show_cloud(*state)
-        self.log_operation(f"剩余 {self.history.visible_count:,} 点", worker_time=worker_time)
+        self.operation_metrics["view"] = perf_counter() - started
+        self.track_frame(self.operation_name, self.operation_started)
+        self.log_operation(f"剩余 {self.history.visible_count:,} 点", worker=worker)
 
     def restore(self, *, undo):
         source, destination = (self.history.undo, self.history.redo) if undo else (self.history.redo, self.history.undo)
@@ -275,7 +376,9 @@ class PointCloudRoi(QObject):
             destination.append(self.history.state)
             self.status = ""
             self.show_cloud(*source.pop())
-            self.log_timing("撤销" if undo else "重做", started, points, f"剩余 {self.history.visible_count:,} 点")
+            name = "撤销" if undo else "重做"
+            self.track_frame(name, started)
+            self.log_timing(name, started, points, f"剩余 {self.history.visible_count:,} 点")
 
     def show_cloud(self, cloud, visibility):
         self.history.current, self.history.visibility = cloud, visibility
@@ -284,6 +387,7 @@ class PointCloudRoi(QObject):
         self.set_selection(None)
 
     def finish_path(self):
+        started = perf_counter()
         vertices = self.vertices[:]
         if self.mode == "rectangle" and len(vertices) == 2:
             a, b = vertices
@@ -296,10 +400,12 @@ class PointCloudRoi(QObject):
             return
         if max(y for _, y in shape) - min(y for _, y in shape) < 2:
             return
+        metrics = {}
         self.start_selection(
             ROI_MODE_NAMES[self.mode],
-            partial(projected_roi, self.history.current, self.viewport.camera_key(), shape, rectangle=self.mode == "rectangle"),
-            vertex_count=len(shape) if self.mode != "rectangle" else None,
+            partial(projected_roi, self.history.current, self.viewport.camera_key(), shape,
+                    rectangle=self.mode == "rectangle", metrics=metrics),
+            vertex_count=len(shape) if self.mode != "rectangle" else None, metrics=metrics, started=started,
         )
 
     def eventFilter(self, widget, event):
@@ -339,6 +445,7 @@ class PointCloudRoi(QObject):
         if kind == QEvent.Type.MouseButtonPress:
             if widget.drag_button is not None:
                 return True
+            widget.cancel_navigation()
             widget.setFocus(Qt.FocusReason.MouseFocusReason)
             if self.mode == "polygon":
                 self.vertices.append(position)
@@ -355,11 +462,10 @@ class PointCloudRoi(QObject):
             self.finish_path()
         return True
 
-    def paint(self, painter):
+    def paint(self, painter, camera):
         if not self.viewport.sample_visible:
             return
         if self.highlight is not None:
-            camera = self.viewport.camera_key()
             if camera != self.highlight_camera:
                 rotation, scale, center = camera_projection(*camera)
                 xy = self.highlight @ (np.asarray(rotation)[:, :2] * scale) + center

@@ -1,6 +1,7 @@
 import os
 from time import monotonic
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -13,10 +14,25 @@ from src.pointcloud.spatial_preview import SpatialPointIndex
 from src.project.geometry import PointCloud
 from src.ui.main_window import MainWindow
 from src.ui.point_cloud_roi import projected_roi
+from src.ui import point_cloud_roi
 from src.ui.render_settings import RenderSettings
 
 
 class PointCloudRoiTest(unittest.TestCase):
+    def test_indexed_batches_preserve_every_index_and_respect_the_limit(self):
+        from types import SimpleNamespace
+
+        order = np.array([7, 2, 9, 4, 1, 3, 8, 0, 5, 6])
+        index = SimpleNamespace(
+            order=order, counts=np.array([2, 1, 7]), starts=np.array([0, 2, 3]),
+            visible_tiles=lambda *_: (np.array([1, 0, 2]), None),
+        )
+        cloud = PointCloud(np.zeros((40, 3), dtype=np.float32), spatial_index=index)
+        with patch.object(point_cloud_roi, "ROI_BATCH_SIZE", 4):
+            batches = list(point_cloud_roi.roi_batches(cloud, None, 1, (0, 0), (0, 0), (1, 1)))
+        self.assertEqual([len(batch) for batch in batches], [3, 4, 3])
+        np.testing.assert_array_equal(np.concatenate(batches), order[[2, 0, 1, 3, 4, 5, 6, 7, 8, 9]])
+
     def test_long_self_intersecting_lasso_preserves_crossing_and_boundary_rules(self):
         corners = np.array([(87, 118), (107, 138), (87, 138), (107, 118)])
         vertices = np.vstack([
@@ -88,11 +104,12 @@ class PointCloudRoiTest(unittest.TestCase):
         select_rectangle()
         wait_enabled(button("roiCrop"))
         log = window.message_output.toPlainText()
-        self.assertRegex(log, r"ROI 矩形选择.*3 点.*选中 2 点.*总耗时.*后台")
+        self.assertRegex(log, r"ROI 矩形选择.*3 点.*选中 2 点.*提交.*后台.*投影与粗筛")
+        self.assertRegex(log, r"ROI 矩形选择.*CPU 首帧")
         button("roiCrop").click()
         wait_enabled(button("roiUndo"))
         self.assertEqual(viewport.points.argb.tolist(), [10, 20])
-        self.assertRegex(window.message_output.toPlainText(), r"ROI 裁剪.*3 点.*剩余 2 点.*总耗时")
+        self.assertRegex(window.message_output.toPlainText(), r"ROI 裁剪.*3 点.*剩余 2 点.*提交.*复制.*索引")
         button("roiUndo").click()
         self.assertIs(viewport.points, cloud)
         button("roiRedo").click()

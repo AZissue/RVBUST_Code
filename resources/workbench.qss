@@ -6,6 +6,23 @@ QWidget {
 }
 QFrame#header, QFrame#objects { background: #242424; }
 QFrame#header { border-bottom: 1px solid #393939; }
+QMenu#derivedAssetMenu {
+    background: #262626; border: 1px solid #535353; padding: 3px;
+}
+QMenu#derivedAssetMenu::item { padding: 6px 14px; }
+QMenu#derivedAssetMenu::item:selected { background: #462b31; }
+QDialog#meshParameters { background: #252525; }
+QDialog#meshParameters QComboBox,
+QDialog#meshParameters QAbstractSpinBox {
+    background: #333033; border: 1px solid #595458; border-radius: 4px; padding: 3px 6px;
+}
+QDialog#meshParameters QComboBox QAbstractItemView { background: #333033; }
+QMessageBox#derivedAssetTrashDialog { background: #252525; }
+QMessageBox#derivedAssetTrashDialog QPushButton:default { border-color: #a0a0a0; }
+QMessageBox#derivedAssetTrashDialog QPushButton#moveDerivedAssetToTrash {
+    color: #fff0f2; background: #782e37; border-color: #a6525b;
+}
+QMessageBox#derivedAssetTrashDialog QPushButton#moveDerivedAssetToTrash:hover { background: #963a46; }
 QLabel#brandMark {
     color: #ffffff; background: #bd2431; border: 1px solid #bd2431;
     border-radius: 7px; font-size: 20px; font-weight: 700;
@@ -22,10 +39,21 @@ QLabel#projectTitle {
 QLabel#viewHint, QLabel#footerText { color: #b6b6b6; font-size: 12px; }
 QLabel#viewHint { background: #292929; }
 QLabel#viewHint { border-top: 1px solid #393939; }
+QWidget#geometryEditControls { background: #252525; border-top: 1px solid #393939; }
+QWidget#geometryEditControls QComboBox,
+QWidget#geometryEditControls QAbstractSpinBox {
+    background: #303030; border: 1px solid #4b4b4b; border-radius: 4px; padding: 3px 6px;
+}
+QWidget#geometryEditControls QComboBox QAbstractItemView { background: #303030; }
+QWidget#geometryEditControls QPushButton:disabled { color: #929292; }
 QWidget#viewportTabs { background: #252525; border-bottom: 1px solid #393939; }
 QPushButton[viewTab="true"] { padding: 3px 14px; }
 QFrame#footer { background: #1a1a1a; border-top: 1px solid #393939; }
-QDialog#cameraDialog { background: #242424; }
+QDialog#cameraDialog, QDialog#cameraNetworkDialog { background: #242424; }
+QDialog#cameraNetworkDialog QLineEdit {
+    color: #ededed; background: #303030; border: 1px solid #535353; border-radius: 4px; padding: 5px 8px;
+}
+QDialog#cameraNetworkDialog QLineEdit:focus { border-color: #ff9298; }
 QDialog#markerDialog, QDialog#markerDialog QListWidget { background: #242424; }
 QDialog#cameraDialog QComboBox {
     background: #303030; border: 1px solid #4b4b4b; border-radius: 5px;
@@ -78,7 +106,13 @@ QPushButton[stage="true"]:checked {
 }
 QPushButton[stage="true"]:focus { border-color: #ff9298; }
 QFrame#stageTools { background: #292929; border-bottom: 1px solid #414141; }
+QComboBox#fillMode {
+    background: #303030; border: 1px solid #8b666c; border-radius: 4px; padding-left: 5px;
+}
+QComboBox#fillMode QAbstractItemView { background: #303030; selection-background-color: #512f39; }
+QComboBox#fillMode:disabled { color: #aaa; }
 QScrollArea#stageToolScroll, QScrollArea#stageToolScroll QWidget#qt_scrollarea_viewport { background: #292929; }
+QStackedWidget#stageToolPages, QWidget#stageToolPage { background: #292929; }
 QScrollArea#stageToolScroll QScrollBar:horizontal { height: 9px; }
 QFrame#stageToolGroup { background: #292929; border-right: 1px solid #414141; }
 QLabel#toolGroupTitle { color: #9d9d9d; font-size: 11px; }
@@ -90,6 +124,7 @@ QToolButton[stageTool="true"] {
     color: #e1e1e1; background: transparent; border: 1px solid transparent;
     border-radius: 7px; padding: 6px 8px; font-size: 12px;
 }
+QToolButton#fillMeshHoles { padding-top: 1px; padding-bottom: 1px; }
 QToolButton[stageTool="true"]:hover { background: #3b3b3b; border-color: #555555; }
 QToolButton[stageTool="true"]:checked { color: #ffe0e2; background: #462b31; border-color: #96545e; }
 QToolButton[stageTool="true"]:focus { border-color: #ff9298; }

@@ -6,9 +6,9 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QAbstractButton, QButtonGroup, QDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
+    QAbstractButton, QButtonGroup, QComboBox, QDialog, QFrame, QHeaderView, QHBoxLayout, QLabel, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QStackedWidget, QToolButton,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from src.acquisition.controller import AcquisitionController
@@ -19,20 +19,27 @@ from src.acquisition.turntable import SimulatedTurntable
 from src.core.system_resources import SystemResourceSampler
 from src.project.geometry import Asset, FORMATS, PointCloud, read_geometry
 from src.project.library import Project
-from src.reconstruction.live_stitch import capture_and_append
+from src.reconstruction.live_stitch import (
+    ACCEPTED, capture_and_append, read_registration, registration_expected, restore_live_scene,
+)
 from src.reconstruction.marker_scan import (
-    CAPTURE_NAME, FrameStore, load_frame_preview, load_offline_frame, stitch_records,
+    CAPTURE_NAME, FrameStore, load_offline_frame, stitch_records,
 )
 
 from .acquisition_dialogs import AcquisitionSetupDialog, QualityDialog
 from .background_task import BackgroundTask, busy_bar
 from .camera_connection import CameraConnection, CameraDialog
 from .camera_preview import CameraPreview
+from .derived_geometry import (
+    DERIVED_ROLE, LOCATED_ROLE, REFERENCE_COUNT_ROLE, DerivedGeometryWorkbench, TOOLS as GEOMETRY_TOOLS,
+)
 from .file_picker import pick_file
 from .frame_preview import FrameImageView, frame_assets, image_picture, read_frame_asset
 from .icons import icon, set_button_icon
-from .marker_dialogs import choose_stitch_frames, marker_picture, show_marker_picture
+from .marker_dialogs import choose_stitch_frames
+from .measurement_workbench import MeasurementWorkbench
 from .point_cloud_roi import RoiHistory, RoiToolbar
+from .project_scene import ProjectScene
 from .render_settings import RenderSettings
 from .viewport import PartViewport, VIEW_CONTROLS
 
@@ -49,6 +56,9 @@ FRAME_ASSET_ROLE = Qt.ItemDataRole.UserRole + 2
 STITCHED_CLOUD = "stitched_cloud"
 LIVE_STITCH_CLOUD = "live_stitch_cloud"
 CLOUD_PREVIEWS = ("point_cloud", STITCHED_CLOUD, LIVE_STITCH_CLOUD)
+REGISTRATION_CAPTIONS = {
+    "anchor": "参考帧", "registered": "已配准", "rejected": "配准失败", "pending": "配准未提交",
+}
 
 
 def label(text, name):
@@ -66,7 +76,93 @@ def panel(name, margins=(16, 16, 16, 16)):
     return widget, layout
 
 
+class ObjectTreeDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        count = index.data(REFERENCE_COUNT_ROLE)
+        located = index.data(LOCATED_ROLE)
+        if not count and located is None:
+            super().paint(painter, option, index)
+            return
+        badge = f"下游 {count}" if count else ""
+        if located:
+            badge = f"{badge}  {located}".strip()
+        if badge and option.rect.width() < option.fontMetrics.horizontalAdvance(badge) + 48 and count:
+            badge = f"下游 {count}"
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        style = cell.widget.style()
+        label = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, cell, cell.widget)
+        badge_width = cell.fontMetrics.horizontalAdvance(badge) + 12
+        visible_width = min(label.width(), cell.widget.viewport().width() - label.left())
+        width = badge_width if badge and visible_width >= badge_width + 40 else 0
+        cell.text = cell.fontMetrics.elidedText(cell.text, Qt.TextElideMode.ElideRight, max(0, label.width() - width))
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, cell, painter, cell.widget)
+        painter.save()
+        if width:
+            tail = QRect(label.left() + visible_width - width, option.rect.top(), width - 4, option.rect.height())
+            painter.setPen(cell.palette.color(QPalette.ColorRole.Text))
+            painter.drawText(tail, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, badge)
+        if located is not None:
+            painter.setPen(cell.palette.color(QPalette.ColorRole.Highlight))
+            painter.drawRect(option.rect.adjusted(0, 0, -1, -1))
+        painter.restore()
+
+
 class ObjectTree(QTreeWidget):
+    def __init__(self):
+        super().__init__()
+        self.checkbox_press_handled = False
+        self.setItemDelegate(ObjectTreeDelegate(self))
+        self.header().setStretchLastSection(False)
+        self.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.header().setMinimumSectionSize(self.viewport().width())
+
+    def checkbox_at(self, position):
+        item = self.itemAt(position)
+        if item is None or item.data(0, Qt.ItemDataRole.CheckStateRole) is None:
+            return None
+        option = QStyleOptionViewItem()
+        self.initViewItemOption(option)
+        option.rect = self.visualItemRect(item)
+        option.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        indicator = self.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, self)
+        return item if indicator.contains(position) else None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.checkbox_press_handled = False
+            item = self.checkbox_at(event.position().toPoint())
+            if item is not None and item.flags() & Qt.ItemFlag.ItemIsEnabled:
+                self.checkbox_press_handled = True
+                checked = item.checkState(0) == Qt.CheckState.Checked
+                item.setCheckState(0, Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked)
+                event.accept()
+                return
+        if event.button() == Qt.MouseButton.RightButton:
+            item = self.itemAt(event.position().toPoint())
+            if item is not None and item.data(0, DERIVED_ROLE) is not None:
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.checkbox_press_handled:
+            self.checkbox_press_handled = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.checkbox_press_handled = self.checkbox_at(event.position().toPoint()) is not None
+            if self.checkbox_press_handled:
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def drawBranches(self, painter, rect, index):
         # Qt may paint the row selection into the indentation before drawing the arrow.
         painter.fillRect(rect, self.viewport().palette().brush(QPalette.ColorRole.Base))
@@ -113,10 +209,14 @@ class MainWindow(QMainWindow):
         self._project_switch = None
         self._closing_preview = False
         self._quality_dialog = None
+        self._single_failure = None
         self.frame_items = {}
         self.marker_record_count = 0
         self.active_frame = None
+        self.checked_image_frame = None
+        self.raw_camera_confirmed = False
         self.image_asset = None
+        self.pending_frame_image = None
         self.live_scene = None
         self.scan_task = None
         self.scan_caption = ""
@@ -149,7 +249,11 @@ class MainWindow(QMainWindow):
         body.setObjectName("workspaceSplitter")
         body.setChildrenCollapsible(False)
         body.addWidget(self.build_object_panel(geometry))
+        self.geometry_edit = DerivedGeometryWorkbench(
+            self, Qt.ItemDataRole.UserRole, FRAME_ASSET_ROLE, FRAME_PATH_ROLE, (STITCHED_CLOUD,),
+        )
         body.addWidget(self.build_viewport(geometry))
+        self.measurement = MeasurementWorkbench(self)
         body.setSizes([224, 1213])
         body.setStretchFactor(0, 0)
         body.setStretchFactor(1, 1)
@@ -159,6 +263,7 @@ class MainWindow(QMainWindow):
         self.message_panel.hide()
         layout.addWidget(self.message_panel)
         layout.addWidget(self.build_footer())
+        self.tree.currentItemChanged.connect(self.geometry_edit.update_tools)
         self.camera_connection.changed.connect(self.update_camera_status)
         self.camera_connection.notification.connect(self.log_message)
         self.camera_connection.shutdown_finished.connect(self.camera_shutdown_finished)
@@ -176,10 +281,25 @@ class MainWindow(QMainWindow):
         self.show_stage(0)
         self.refresh_scan_objects()
         self.update_scan_tools()
+        self.project_scene = ProjectScene(self, FRAME_ASSET_ROLE, FRAME_PATH_ROLE, DERIVED_ROLE, STITCHED_CLOUD)
         if self.sample_item is not None:
-            self.sample_item.setSelected(True)
+            source = self.project_scene.source(self.sample_item)
+            if source is not None and self.viewport.roi is not None:
+                self.roi_histories[source.key] = self.viewport.roi.history
+            with QSignalBlocker(self.tree):
+                self.tree.setCurrentItem(self.sample_item)
+            self.update_scan_tools()
 
     def closeEvent(self, event):
+        if self.geometry_edit.fill_session is not None:
+            if not self.geometry_edit.finish_fill(after_save=self.close):
+                event.ignore()
+                return
+        if self.geometry_edit.state == "preview":
+            self.geometry_edit.cancel()
+        elif self.geometry_edit.state is not None:
+            self._closing_preview = True
+            self.geometry_edit.cancel()
         self._closing_preview |= self.camera_preview.requested or self.camera_connection.operation == "preview"
         self.camera_preview.stop()
         if self.acquisition_controller.state in ("running", "paused", "stopping"):
@@ -209,6 +329,10 @@ class MainWindow(QMainWindow):
             return
         super().closeEvent(event)
         if event.isAccepted():
+            self.project_scene.closing = True
+            self.project_scene.pending.clear()
+            self.viewport.cancel_overlay_render()
+            self.measurement.close()
             self._closing_preview = False
             self.viewport.close_gpu()
             self.closed.emit()
@@ -240,6 +364,11 @@ class MainWindow(QMainWindow):
     def toggle_camera_preview(self):
         if self.camera_preview.requested:
             self.camera_preview.stop()
+            current = self.tree.currentItem()
+            if current is not None and self.view_stack.currentWidget() is self.image_view:
+                kind = current.data(0, FRAME_ASSET_ROLE)
+                if kind in ("image", "depth"):
+                    self.preview_frame_asset(current, current.data(0, FRAME_PATH_ROLE), kind)
         else:
             self.set_view_mode("2d")
             self.camera_preview.start()
@@ -350,8 +479,19 @@ class MainWindow(QMainWindow):
             select()
 
     def run_marker_tool(self, name):
-        if name in ("captureFrame", "previewCapture3d"):
-            self.camera_preview.run_acquisition(self.acquisition_controller.capture_single)
+        if name == "measureDimensions":
+            self.measurement.open()
+            return
+        if name in GEOMETRY_TOOLS:
+            self.geometry_edit.configure(name)
+        elif name == "exportGeometry":
+            self.geometry_edit.export()
+        elif name == "undoGeometryEdit":
+            self.geometry_edit.use_source()
+        elif name in ("captureFrame", "previewCapture3d"):
+            self.camera_preview.run_acquisition(partial(
+                self.acquisition_controller.capture_single, self._acquisition_plan.thresholds,
+            ))
         elif name == "inspectMarkers":
             records = self.frame_store.records()
             current = self.tree.currentItem()
@@ -371,61 +511,79 @@ class MainWindow(QMainWindow):
         cloud = pick_file(self, "选择逐像素对齐的有序点云（毫米）", "有序点云 (*.ply)", directory=image.parent)
         if cloud is None:
             return
+
+        def import_frame():
+            pixels, points, rgb = load_offline_frame(image, cloud)
+            return capture_and_append(
+                self.frame_store, pixels, points, point_rgb=rgb,
+                max_rms_mm=self._acquisition_plan.thresholds.max_rms_mm,
+            )
+
         self.start_scan_task(
-            "正在导入识别帧",
-            lambda: capture_and_append(self.frame_store, *load_offline_frame(image, cloud)),
-            self.finish_capture,
+            "正在导入识别帧", import_frame, self.finish_capture,
         )
 
-    def start_scan_task(self, caption, operation, on_success):
+    def start_scan_task(self, caption, operation, on_success, *, on_error=None, on_progress=None):
         if self.scan_task is not None or self._closing_preview:
             return
         self.scan_caption = caption
-        self.scan_task = BackgroundTask(operation)
+        self.scan_task = BackgroundTask(operation, report_progress=on_progress is not None)
+        if on_progress is not None:
+            self.scan_task.signals.progress.connect(on_progress, Qt.ConnectionType.QueuedConnection)
         self.scan_task.signals.finished.connect(
-            partial(self.finish_scan_task, on_success), Qt.ConnectionType.QueuedConnection,
+            partial(self.finish_scan_task, on_success, on_error), Qt.ConnectionType.QueuedConnection,
         )
         self.update_scan_tools()
         self.set_preview_busy(self.preview_busy)
         QThreadPool.globalInstance().start(self.scan_task)
 
-    def finish_scan_task(self, on_success, result, error):
+    def finish_scan_task(self, on_success, on_error, result, error):
         caption = self.scan_caption
         self.scan_task = None
         self.scan_caption = ""
         if self._closing_preview:
+            self.geometry_edit.clear_preview(refresh=False)
             self.close()
             return
         self.update_scan_tools()
         self.set_preview_busy(self.preview_busy)
         if error is None:
             on_success(result)
+        elif on_error is not None:
+            on_error(error)
         else:
             self.log_message(f"{caption}失败：{error}", level="error")
             QMessageBox.warning(self, "扫描处理失败", error)
+        pending, self.pending_frame_image = self.pending_frame_image, None
+        if (pending is not None and self.tree.currentItem() is pending[0]
+                and self.view_stack.currentWidget() is self.image_view):
+            self.preview_frame_asset(*pending)
 
     def finish_capture(self, update, error=None):
+        manual = self.acquisition_controller.manual_single and self.acquisition_controller.state == "running"
         if error is not None:
-            if self.camera_preview.requested or self._closing_preview:
-                self.log_message(f"3D 采集失败：{error}", "error")
-                if not self._closing_preview:
+            self.log_message(f"3D 采集失败：{error}", "error")
+            if manual and not self._closing_preview:
+                self.show_single_failure("3D 采集或保存失败", error, "检查相机连接和工程目录后补拍。")
+            elif not self._closing_preview:
+                if self.camera_preview.requested:
                     self.toggle_messages.setChecked(True)
-            else:
-                QMessageBox.warning(self, "采集失败", error)
+                else:
+                    QMessageBox.warning(self, "采集失败", error)
             return
         if self._closing_preview:
             return
         path = update if isinstance(update, Path) else update.record.path
-        self.refresh_scan_objects()
+        self.refresh_scan_objects(update=None if isinstance(update, Path) else update)
         self.update_scan_tools()
         self.active_frame = path
         group = self.frame_items[path]
         group.setExpanded(True)
         if isinstance(update, Path):
             self.log_message(f"已保存{group.text(0)}")
-            if self.align_markers:
-                self.log_message("本帧缺少可用于标记点拼接的对齐图像或有效点云。", "warning")
-            self.tree.setCurrentItem(group.child(0) or group)
+            item = group.child(0) or group
+            self.tree.setCurrentItem(item)
+            self.activate_preview(item, force=True)
             self.tree.scrollToItem(group)
             return
         record = update.record
@@ -438,65 +596,112 @@ class MainWindow(QMainWindow):
             self.log_message(f"本帧未叠加，已保留原始帧：{update.alignment_error}", "warning")
             if self.live_scene is not None and self.sample_item is self.live_stitch_item:
                 self.view_hint.setText(f"{self.live_summary()}　·　本帧未对齐")
-            else:
-                self.tree.setCurrentItem(group.child(0) or group)
+            if manual:
+                registration = update.registration
+                metrics = (f"有效三维圆点 {record.valid_markers}/{record.total_markers}"
+                           f" · 共有圆点 {registration.matches} 对")
+                if registration.rms_mm is not None:
+                    metrics += f" · RMS {registration.rms_mm:.3f} mm"
+                guidance = (
+                    "检查工程目录的可写状态后补拍。" if registration.status == "pending"
+                    else "确保清晰可见且分布充足的标记。已有参考帧时，请保留与合格视角重叠的标记后补拍。"
+                )
+                self.show_single_failure(
+                    group.text(0), f"{update.alignment_error}\n{metrics}", guidance, group,
+                )
             return
         self.show_live_scene(update.scene)
 
+    def show_single_failure(self, title, message, guidance, group=None):
+        dialog = QMessageBox(QMessageBox.Icon.Warning, title, message, parent=self)
+        dialog.setObjectName("singleCaptureFailure")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setInformativeText(guidance)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        resume = dialog.addButton("继续／补拍", QMessageBox.ButtonRole.RejectRole)
+        view = dialog.addButton("查看本帧", QMessageBox.ButtonRole.ActionRole) if group else None
+        dialog.setDefaultButton(resume)
+        dialog.setEscapeButton(resume)
+        self._single_failure = dialog
+
+        def finished(_):
+            self._single_failure = None
+            self.update_scan_tools()
+            if view is not None and dialog.clickedButton() is view:
+                self.camera_preview.stop()
+                assets = {group.child(i).data(0, FRAME_ASSET_ROLE): group.child(i)
+                          for i in range(group.childCount())}
+                image = assets.get("image")
+                if image is not None:
+                    self.inspect_frame(image.data(0, FRAME_PATH_ROLE))
+                else:
+                    self.tree.setCurrentItem(assets.get("depth") or group.child(0) or group)
+                self.tree.scrollToItem(group)
+
+        dialog.finished.connect(finished)
+        self.update_scan_tools()
+        dialog.open()
+
     def live_summary(self):
         scene = self.live_scene
-        if scene.provisional:
-            return "首帧预览 · 圆点不足，等待可用于配准的参考帧"
         return f"已叠加 {scene.frame_count} 帧 · {scene.point_count:,} 个点"
 
+    def ensure_live_item(self):
+        if self.live_stitch_item is None:
+            self.live_stitch_item = self.add_geometry_item(
+                self.tree.topLevelItem(1), LIVE_STITCH_CLOUD, "实时拼接预览",
+                "按已提交的帧位姿叠加原始点云的预览。",
+            )
+
     def show_live_scene(self, scene):
-        self.set_view_mode("3d")
+        if scene is None:
+            self.log_message("未找到可用于重建实时预览的已提交位姿。", "warning")
+            return
         self.live_scene = scene
         self.preview_geometries[LIVE_STITCH_CLOUD] = (), scene.preview
-        self.preview_geometries.pop(STITCHED_CLOUD, None)
-        if self.live_stitch_item is None:
-            group = self.tree.topLevelItem(1)
-            self.live_stitch_item = self.add_geometry_item(
-                group, LIVE_STITCH_CLOUD, "实时拼接预览", "实时预览。完整点云可从拼接结果打开。",
-            )
+        self.ensure_live_item()
         self.live_stitch_item.setText(0, f"实时预览 · {scene.frame_count} 帧")
-        if self.stitched_item is not None:
-            self.stitched_item.setText(0, "标记点拼接结果" if scene.frame_count > 1 else "单帧点云")
-        if self.sample_item is self.live_stitch_item:
-            if scene.reference_replaced:
-                self.viewport.reset_view()
-            self.viewport.replace_points(scene.preview)
-            self.toggle.setChecked(True)
-            with QSignalBlocker(self.tree):
+        if not self.project_scene.raw_camera_overlay:
+            self.set_view_mode("3d")
+            if self.sample_item is self.live_stitch_item:
+                self.viewport.replace_points(scene.preview)
+                self.toggle.setChecked(True)
+                with QSignalBlocker(self.tree):
+                    self.tree.setCurrentItem(self.live_stitch_item)
+            elif self.tree.currentItem() is self.live_stitch_item:
+                self.activate_preview(self.live_stitch_item)
+            else:
                 self.tree.setCurrentItem(self.live_stitch_item)
-        else:
-            self.tree.setCurrentItem(self.live_stitch_item)
-        self.view_hint.setText(self.live_summary())
-        self.tree.scrollToItem(self.live_stitch_item)
+            self.view_hint.setText(self.live_summary())
+            self.tree.scrollToItem(self.live_stitch_item)
         if scene.rms_mm is not None:
             self.log_message(
                 f"本帧已叠加 · {scene.matches} 对共有圆点 · 配准 RMS {scene.rms_mm:.3f} mm · "
                 f"累计 {scene.frame_count} 帧"
             )
-        elif scene.reference_replaced:
-            self.log_message("已使用合格帧建立参考坐标系，之前的未配准帧仍保留。")
+        else:
+            self.log_message("已使用合格帧建立参考坐标系。")
 
     def inspect_frame(self, path):
-        paths = self.frame_store.records()
-        if path not in paths:
-            self.log_message("找不到所选扫描帧。", "warning")
-            return
-
-        def prepare():
-            image, pixels, valid, warning = load_frame_preview(path)
-            return marker_picture(image, pixels, valid), int(valid.sum()), len(valid), warning
-
-        index = paths.index(path) + 1
-        self.start_scan_task(
-            "正在读取圆点结果", prepare, lambda result: show_marker_picture(self, f"扫描帧 {index:02d}", *result),
-        )
+        group = self.frame_items.get(path)
+        if group is not None:
+            for index in range(group.childCount()):
+                leaf = group.child(index)
+                if leaf.data(0, FRAME_ASSET_ROLE) == "image":
+                    self.tree.scrollToItem(leaf)
+                    if self.tree.currentItem() is leaf:
+                        self.preview_frame_asset(leaf, path, "image")
+                    else:
+                        self.tree.setCurrentItem(leaf)
+                    return
+        self.log_message("所选帧没有已归档的 2D 图像。", "warning")
 
     def inspect_tree_frame(self, item, column):
+        if item.data(0, FRAME_ASSET_ROLE) == "points":
+            return
+        if self.project_scene.source(item) is not None:
+            self.activate_preview(item, force=True)
+            return
         path = item.data(0, FRAME_PATH_ROLE)
         if (path is not None and item.data(0, FRAME_ASSET_ROLE) is None
                 and self.camera_connection.operation is None and path in self.frame_store.records()):
@@ -510,27 +715,16 @@ class MainWindow(QMainWindow):
     def show_stitch_result(self, data):
         result, geometry = data
         self.preview_geometries[STITCHED_CLOUD] = geometry
-        if self.live_stitch_item is not None:
-            live_item = self.live_stitch_item
-            if self.sample_item is live_item:
-                self.sample_item = None
-            self.live_stitch_item = self.live_scene = None
-            self.preview_geometries.pop(LIVE_STITCH_CLOUD, None)
-            with QSignalBlocker(self.tree):
-                live_item.parent().removeChild(live_item)
         self.refresh_scan_objects()
-        self.stitched_item.setText(0, "标记点拼接结果")
-        if self.tree.currentItem() is self.stitched_item:
-            self.activate_preview(self.stitched_item, force=True)
-        else:
-            self.tree.setCurrentItem(self.stitched_item)
+        self.tree.setCurrentItem(self.stitched_item)
+        self.show_geometry_preview(self.stitched_item, STITCHED_CLOUD, geometry)
         self.tree.scrollToItem(self.stitched_item)
         self.log_message(
             f"标记点拼接完成 · {len(result.transforms)} 帧 · "
             f"{len(geometry[1]):,} 点 · 局部圆点配准 RMS {result.rms_mm:.3f} mm"
         )
 
-    def refresh_scan_objects(self):
+    def refresh_scan_objects(self, *, update=None):
         if self.frame_store is None:
             return
         paths = self.frame_store.all_frames()
@@ -553,17 +747,41 @@ class MainWindow(QMainWindow):
                 except (OSError, ValueError, EOFError) as error:
                     self.log_message(f"无法读取{frame_item.text(0)}：{error}", "warning")
                     continue
+                try:
+                    if self.align_markers:
+                        registration = (update.registration if update is not None and update.record.path == path
+                                        else read_registration(self.frame_store, path))
+                        if registration is not None:
+                            status = REGISTRATION_CAPTIONS[registration.status]
+                            frame_item.setText(0, f"帧 {index:02d} · {status}")
+                            details = (f"有效三维圆点 {registration.valid_markers} · "
+                                       f"共有圆点 {registration.matches} · RMS "
+                                       + ("不适用" if registration.rms_mm is None else f"{registration.rms_mm:.3f} mm"))
+                            reference = f"\n参考帧 {registration.reference}" if registration.reference else ""
+                            frame_item.setToolTip(0, f"{path}\n{details}{reference}\n{registration.reason}".rstrip())
+                            if registration.status in ACCEPTED:
+                                self.ensure_live_item()
+                        elif registration_expected(path):
+                            frame_item.setText(0, f"帧 {index:02d} · 配准未提交")
+                            frame_item.setToolTip(0, f"{path}\n未找到已提交的帧位姿。")
+                except (OSError, ValueError, EOFError, KeyError, TypeError) as error:
+                    frame_item.setText(0, f"帧 {index:02d} · 配准记录异常")
+                    frame_item.setToolTip(0, f"{path}\n{error}")
+                    self.log_message(f"无法读取{frame_item.text(0)}：{error}", "warning")
                 for kind, title, glyph in assets:
                     leaf = QTreeWidgetItem(frame_item, [title])
                     leaf.setIcon(0, icon(glyph))
                     leaf.setData(0, FRAME_PATH_ROLE, path)
                     leaf.setData(0, FRAME_ASSET_ROLE, kind)
+                    if kind in ("points", "mesh"):
+                        leaf.setFlags(leaf.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                        leaf.setCheckState(0, Qt.CheckState.Unchecked)
             self.scan_frame_group.setExpanded(True)
             if self.active_frame is None:
                 self.active_frame = paths[-1]
         if self.stitched_item is None and self.frame_store.result_path.is_file():
             self.stitched_item = self.add_geometry_item(
-                group, STITCHED_CLOUD, "标记点拼接结果", str(self.frame_store.result_path),
+                group, STITCHED_CLOUD, "历史拼接结果", str(self.frame_store.result_path),
             )
         if paths or self.stitched_item is not None:
             group.setExpanded(True)
@@ -574,17 +792,19 @@ class MainWindow(QMainWindow):
         has_store = self.frame_store is not None
         acquisition_state = self.acquisition_controller.state
         acquisition_idle = acquisition_state not in ("running", "paused", "stopping")
+        editing = self.geometry_edit.state is not None
         idle = (
             self.import_task is None and self.scan_task is None
-            and self.camera_connection.operation is None and acquisition_idle and not self._closing_preview
+            and self.camera_connection.operation is None and acquisition_idle and not self._closing_preview and not editing
         )
         preview = self.camera_preview
         device_ready = (
             self.import_task is None and self.scan_task is None and acquisition_idle
             and self.camera_connection.operation in (None, "preview")
-            and not self.camera_connection.releasing and not preview.transitioning and not self._closing_preview
+            and not self.camera_connection.releasing and not preview.transitioning and not self._closing_preview and not editing
         )
         preview_ready = device_ready and self.camera_dialog is None and self.camera_connection.connected is not None
+        preview_ready = preview_ready and self._single_failure is None
         for name in ("backToProjects", "connectCamera"):
             self.findChild(QAbstractButton, name).setEnabled(device_ready and self.camera_dialog is None)
         for name in ("testImportPointCloud", "testImportModel"):
@@ -600,13 +820,16 @@ class MainWindow(QMainWindow):
         )
         self.findChild(QToolButton, "previewRecognition").setEnabled(device_ready)
         self.deferred_stage_tools["previewCapture3d"].setEnabled(preview_ready and has_store)
-        self.view_tabs.setEnabled(self.scan_task is None)
+        self.view_tabs.setEnabled(self.scan_task is None and self.geometry_edit.state in (None, "selecting_boundary"))
+        if self.roi_toolbar is not None:
+            self.roi_toolbar.setEnabled(not editing)
         self.update_tree_enabled()
         commands = {
             "captureFrame": (self.camera_connection.connected is not None, "请先在「准备」中连接相机"),
             "importMarkerFrame": (self.align_markers, "请从工程中心新建「标记点拼接」扫描"),
             "inspectMarkers": (self.marker_record_count > 0, "请先采集或导入识别帧"),
             "runAlignment": (self.marker_record_count >= 2, "请先采集或导入至少两帧"),
+            "measureDimensions": (True, ""),
         }
         for name, (ready, hint) in commands.items():
             button = self.deferred_stage_tools[name]
@@ -630,6 +853,7 @@ class MainWindow(QMainWindow):
             acquisition_state in ("running", "paused")
         )
         self.findChild(QAbstractButton, "checkScanQuality").setEnabled(has_store)
+        self.geometry_edit.update_tools()
 
     def toggle_turntable(self, checked=False):
         button = self.findChild(QAbstractButton, "connectTurntable")
@@ -727,6 +951,7 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(8, 4, 8, 4)
         row.setSpacing(0)
         self.stage_tools = QStackedWidget()
+        self.stage_tools.setObjectName("stageToolPages")
         self.deferred_stage_tools: dict[str, QToolButton] = {}
         self.stage_scroll = QScrollArea()
         self.stage_scroll.setObjectName("stageToolScroll")
@@ -782,19 +1007,20 @@ class MainWindow(QMainWindow):
             ),
             "Editing": (
                 ("点云处理", (
-                    ("裁剪", "cropPointCloud", "scan", None),
+                    ("重叠清理", "cleanPointCloudOverlap", "scan", None),
                     ("去噪", "filterPointCloud", "filter", None),
                     ("降采样", "downsamplePointCloud", "downsample", None),
                 )),
                 ("网格封装", (("生成网格", "buildMesh", "mesh", None),)),
                 ("网格编辑", (
+                    ("网格医生", "inspectMesh", "inspect", None),
                     ("删除浮片", "removeMeshFragments", "clear", None),
                     ("局部补洞", "fillMeshHoles", "patch", None),
                     ("平滑", "smoothMesh", "smooth", None),
                     ("减面", "simplifyMesh", "downsample", None),
                 )),
                 ("编辑结果", (
-                    ("撤销", "undoGeometryEdit", "back", None),
+                    ("返回源资产", "undoGeometryEdit", "back", None),
                     ("导出", "exportGeometry", "export", None),
                 )),
             ),
@@ -824,6 +1050,7 @@ class MainWindow(QMainWindow):
         }
         for stage_key, _ in STAGES:
             page = QWidget()
+            page.setObjectName("stageToolPage")
             tools = QHBoxLayout(page)
             tools.setContentsMargins(0, 0, 0, 0)
             tools.setSpacing(0)
@@ -840,7 +1067,22 @@ class MainWindow(QMainWindow):
                         self.set_stage_tool_available(name, False)
                     else:
                         button.clicked.connect(action)
-                    buttons.addWidget(button)
+                    if name == "fillMeshHoles":
+                        button.setIconSize(QSize(18, 18))
+                        column = QVBoxLayout()
+                        column.setSpacing(1)
+                        self.fill_mode = QComboBox()
+                        self.fill_mode.setObjectName("fillMode")
+                        self.fill_mode.setAccessibleName("补洞模式")
+                        self.fill_mode.addItem("平面", "planar")
+                        self.fill_mode.addItem("曲面", "curved")
+                        self.fill_mode.setFixedHeight(22)
+                        self.fill_mode.hide()
+                        column.addWidget(button)
+                        column.addWidget(self.fill_mode)
+                        buttons.addLayout(column)
+                    else:
+                        buttons.addWidget(button)
                 if title == "拼接与质量" and self.project is not None and self.project.scan is not None:
                     buttons.addWidget(label(self.project.scan.algorithm_label, "toolAlgorithm"))
                 tools.addWidget(group)
@@ -853,11 +1095,26 @@ class MainWindow(QMainWindow):
         self.toggle.setCheckable(True)
         self.toggle.setChecked(self.has_geometry)
         self.toggle.setEnabled(self.has_geometry)
-        self.toggle.toggled.connect(self.set_sample_visible)
+        self.toggle.toggled.connect(self.toggle_selected_sample)
         buttons.addWidget(self.toggle)
         reset = self.tool_button("复位视图", "resetView", "reset")
-        reset.clicked.connect(lambda: self.viewport.reset_view())
+        reset.clicked.connect(lambda: (self.geometry_edit.preview or self.viewport).reset_view())
         buttons.addWidget(reset)
+        self.overlay_coordinates = QComboBox()
+        self.overlay_coordinates.setAccessibleName("叠加坐标")
+        self.overlay_coordinates.addItems(("默认坐标校验", "相机坐标（原始帧）"))
+        self.overlay_coordinates.setToolTip("叠加坐标 · 仅在各原始帧来自同一固定相机及同一坐标配置时选择相机坐标")
+        self.overlay_coordinates.currentIndexChanged.connect(self.change_overlay_coordinates)
+        if self.frame_store is not None:
+            buttons.addWidget(self.overlay_coordinates)
+        else:
+            self.overlay_coordinates.hide()
+        self.points_on_top = self.tool_button("点云置顶", "pointsOnTop", "scan")
+        self.points_on_top.setCheckable(True)
+        self.points_on_top.setToolTip("忽略 Mesh 对点云的遮挡，便于检查源测点")
+        self.points_on_top.toggled.connect(lambda: self.project_scene.refresh())
+        self.points_on_top.hide()
+        buttons.addWidget(self.points_on_top)
         row.addWidget(view)
         return ribbon
 
@@ -894,12 +1151,13 @@ class MainWindow(QMainWindow):
 
         asset, geometry = result
         group = self.tree.topLevelItem(1 if asset.kind == "point_cloud" else 0)
+        replaced = None
         with QSignalBlocker(self.tree):
             for index in range(group.childCount()):
                 child = group.child(index)
                 if (not child.flags() & Qt.ItemFlag.ItemIsSelectable
                         or child.data(0, Qt.ItemDataRole.UserRole) == asset.kind):
-                    previous = group.takeChild(index)
+                    previous = replaced = group.takeChild(index)
                     if self.empty_scan_item is previous:
                         self.empty_scan_item = None
                     if self.sample_item is previous:
@@ -908,7 +1166,9 @@ class MainWindow(QMainWindow):
             self.preview_geometries[asset.kind] = geometry
             item = self.add_geometry_item(group, asset.kind, asset.name, str(asset.path))
         group.setExpanded(True)
+        self.project_scene.remove(replaced)
         self.tree.setCurrentItem(item)
+        self.activate_preview(item, force=True)
         self.tree.scrollToItem(item)
         self.log_message(f"已离线导入：{asset.name}")
 
@@ -1018,7 +1278,7 @@ class MainWindow(QMainWindow):
         item.setIcon(0, icon("empty"))
         return item
 
-    def create_viewport(self, geometry, kind=None):
+    def create_viewport(self, geometry, kind=None, *, defer_gpu=False):
         faces, points = geometry or (None, ())
         history = None
         enable_roi = kind != LIVE_STITCH_CLOUD
@@ -1028,6 +1288,7 @@ class MainWindow(QMainWindow):
                 history = self.roi_histories[kind] = RoiHistory(points)
         viewport = PartViewport(
             faces, points, render_settings=self.render_settings, roi_history=history, enable_roi=enable_roi,
+            defer_gpu=defer_gpu,
         )
         if not self.is_demo:
             viewport.setAccessibleName("工程三维视图")
@@ -1085,9 +1346,64 @@ class MainWindow(QMainWindow):
         self.view_buttons[mode].setChecked(True)
         self.view_stack.setCurrentWidget(self.geometry_view if mode == "3d" else self.image_view)
 
+    def change_overlay_coordinates(self, index):
+        scene = self.project_scene
+        enabled = index == 1
+        if enabled and not self.raw_camera_confirmed:
+            answer = QMessageBox.question(
+                self, "确认相机坐标叠加", "请确认拟叠加的原始帧来自同一固定相机和同一输出坐标配置。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            self.raw_camera_confirmed = answer == QMessageBox.StandardButton.Yes
+            enabled = self.raw_camera_confirmed
+        if not scene.set_raw_camera_overlay(enabled) or index != int(enabled):
+            with QSignalBlocker(self.overlay_coordinates):
+                self.overlay_coordinates.setCurrentIndex(int(scene.raw_camera_overlay))
+
+    def select_checked_frame(self, path):
+        self.checked_image_frame = path
+        if (self.view_stack.currentWidget() is self.image_view and not self.camera_preview.requested
+                and self.geometry_edit.state is None):
+            self.switch_view("2d")
+
     def switch_view(self, mode, checked=True):
-        self.set_view_mode(mode)
+        if mode == "2d":
+            self.measurement.close()
+        editing = self.geometry_edit.state
+        if editing == "selecting_boundary":
+            if mode == "3d":
+                self.set_view_mode("3d")
+                return
+            if not self.geometry_edit.finish_fill(after_save=partial(self.switch_view, mode)):
+                self.set_view_mode("3d")
+                return
+            editing = None
+        self.set_view_mode("3d" if editing is not None else mode)
+        if editing in ("calculating", "saving") or (editing == "preview" and mode == "3d"):
+            return
         if mode == "2d" and self.camera_preview.requested:
+            return
+        if mode == "2d" and editing is None and self.checked_image_frame in self.frame_items:
+            path = self.checked_image_frame
+            frame = self.frame_items[path]
+            for index in range(frame.childCount()):
+                leaf = frame.child(index)
+                if leaf.data(0, FRAME_ASSET_ROLE) == "image":
+                    if self.tree.currentItem() is leaf:
+                        self.preview_frame_asset(leaf, path, "image")
+                    else:
+                        self.tree.setCurrentItem(leaf)
+                    return
+            with QSignalBlocker(self.tree):
+                self.tree.setCurrentItem(frame)
+            self.pending_frame_image = self.image_asset = None
+            self.image_view.set_picture(empty_text=f"{self.frame_label(path)} 无 2D 图像")
+            return
+        if mode == "3d" and self.project_scene.visible:
+            selected = self.project_scene.selected
+            with QSignalBlocker(self.tree):
+                self.tree.setCurrentItem(selected if self.geometry_edit.is_tree_item(selected) else self.sample_item)
             return
         if mode == "3d" and self.sample_item is not None:
             with QSignalBlocker(self.tree):
@@ -1109,7 +1425,7 @@ class MainWindow(QMainWindow):
             if kind in leaves:
                 self.tree.setCurrentItem(leaves[kind])
                 return
-        if mode == "2d":
+        if mode == "2d" and editing is None:
             self.image_view.set_picture()
 
     def update_roi_toolbar(self):
@@ -1128,8 +1444,13 @@ class MainWindow(QMainWindow):
     def update_roi_hint(self):
         roi = self.viewport.roi
         self.update_tree_enabled()
+        if hasattr(self, "deferred_stage_tools"):
+            self.geometry_edit.update_tools()
         if roi is None:
             return
+        if (hasattr(self, "project_scene") and not self.project_scene.refreshing
+                and self.geometry_edit.preview is None):
+            self.project_scene.set_suspended(roi.mode != "navigate" or self.measurement.active)
         hints = {
             "navigate": VIEW_CONTROLS,
             "rectangle": "按住左键拖出矩形 · 松开完成",
@@ -1140,7 +1461,10 @@ class MainWindow(QMainWindow):
 
     def update_tree_enabled(self):
         roi = self.viewport.roi
-        self.tree.setEnabled(self.scan_task is None and (roi is None or roi.task is None))
+        self.tree.setEnabled(
+            self.scan_task is None and self.geometry_edit.state in (None, "selecting_boundary", "preview")
+            and (roi is None or roi.task is None)
+        )
 
     def build_message_panel(self):
         widget, layout = panel("messagePanel", (0, 0, 0, 0))
@@ -1172,7 +1496,7 @@ class MainWindow(QMainWindow):
         return widget
 
     def log_message(self, message, level="info"):
-        level_label = {"info": "信息", "warning": "警告", "error": "错误"}.get(level, "信息")
+        level_label = {"info": "信息", "debug": "调试", "warning": "警告", "error": "错误"}.get(level, "信息")
         timestamp = QTime.currentTime().toString("HH:mm:ss")
         self.message_output.appendPlainText(f"{timestamp} [{level_label}] {message}")
         self.message_output.ensureCursorVisible()
@@ -1258,6 +1582,8 @@ class MainWindow(QMainWindow):
         self.log_message(f"三维预览生成失败：{error}", level="error")
 
     def show_stage(self, index):
+        if index != 3 and self.measurement.active:
+            self.measurement.close()
         self.stage_index = index
         self.stage_group.button(index).setChecked(True)
         self.stage_tools.setCurrentIndex(index)
@@ -1269,13 +1595,40 @@ class MainWindow(QMainWindow):
         if column != 0:
             return
         checked = item.checkState(0) == Qt.CheckState.Checked
+        if (hasattr(self, "geometry_edit") and self.geometry_edit.state in ("selecting_boundary", "preview")
+                and item.data(0, Qt.ItemDataRole.CheckStateRole) is not None):
+            with QSignalBlocker(self.tree):
+                scene = self.project_scene
+                source = scene.source(item)
+                original = (source.key in scene.visible or source.key in scene.pending) if source else (
+                    item is self.sample_item and self.toggle.isChecked()
+                )
+                item.setCheckState(0, Qt.CheckState.Checked if original else Qt.CheckState.Unchecked)
+            return
+        scene = getattr(self, "project_scene", None)
+        if scene is not None and scene.source(item) is not None:
+            if item.data(0, Qt.ItemDataRole.CheckStateRole) is not None:
+                scene.request(item, checked)
+            return
         if item is self.sample_item:
-            self.toggle.setChecked(checked)
+            with QSignalBlocker(self.toggle):
+                self.toggle.setChecked(checked)
+            self.set_sample_visible(checked)
         elif checked:
             self.tree.setCurrentItem(item)
 
     def activate_preview(self, item, *, force=False):
         if item is None:
+            return
+        if hasattr(self, "measurement") and self.measurement.select_tree_item(item):
+            return
+        if hasattr(self, "geometry_edit"):
+            if self.geometry_edit.intercept_preview_navigation(item):
+                return
+        scene = getattr(self, "project_scene", None)
+        if scene is not None and scene.select(item, force=force):
+            return
+        if hasattr(self, "geometry_edit") and self.geometry_edit.open_entry(item):
             return
         path = item.data(0, FRAME_PATH_ROLE)
         if path is not None:
@@ -1288,8 +1641,16 @@ class MainWindow(QMainWindow):
         kind = item.data(0, Qt.ItemDataRole.UserRole)
         if kind is None:
             return
+        if kind == LIVE_STITCH_CLOUD and scene is not None and scene.raw_camera_overlay:
+            self.log_message("请切回默认坐标校验后显示实时拼接预览。", "warning")
+            return
         self.set_view_mode("3d")
         if item is self.sample_item and not force:
+            return
+        if kind == LIVE_STITCH_CLOUD and kind not in self.preview_geometries:
+            self.start_scan_task(
+                "正在重建实时预览", partial(restore_live_scene, self.frame_store), self.show_live_scene,
+            )
             return
         if kind == STITCHED_CLOUD and kind not in self.preview_geometries:
             if self.camera_connection.operation is not None:
@@ -1308,34 +1669,70 @@ class MainWindow(QMainWindow):
                 return
             if self.image_asset == (path, kind) and not self.image_view.picture.isNull():
                 return
+            self.image_asset = None
             self.image_view.set_picture()
+            if self.scan_task is not None:
+                self.pending_frame_image = item, path, kind
+                return
         else:
             self.set_view_mode("3d")
+            if self.project_scene.source(item) is not None:
+                self.project_scene.select(item, force=True)
+                return
             if item is self.sample_item:
                 return
         self.start_scan_task(
             f"正在读取{item.text(0)}",
             partial(read_frame_asset, path, kind),
             partial(self.show_frame_asset, item, path, kind),
+            on_error=partial(self.show_frame_image_error, item, path, kind) if kind in ("image", "depth") else None,
         )
+
+    def frame_label(self, path):
+        return self.frame_items[path].text(0).split(" · ", 1)[0]
+
+    def show_frame_image_error(self, item, path, kind, error):
+        label = f"{self.frame_label(path)} 的 {item.text(0)}读取失败"
+        self.log_message(f"{label} · {error}", "warning")
+        if (self.tree.currentItem() is item and self.view_stack.currentWidget() is self.image_view
+                and not self.camera_preview.requested):
+            self.image_view.set_picture(empty_text=label)
 
     def show_frame_asset(self, item, path, kind, data):
         if self.tree.currentItem() is not item:
             return
         if kind in ("image", "depth"):
-            if self.camera_preview.requested:
+            if self.camera_preview.requested or self.view_stack.currentWidget() is not self.image_view:
                 return
             self.image_asset = path, kind
-            self.image_view.set_picture(data)
+            label = f"{self.frame_label(path)} · {item.text(0)}"
+            summary = f"{label}\n{data.summary}" if data.summary else label
+            self.image_view.set_picture(data.picture, data.markers, summary)
         else:
             self.show_geometry_preview(item, "point_cloud" if kind == "points" else "model", data, frame=True)
 
     def show_geometry_preview(self, item, kind, geometry, *, frame=False):
+        scene = getattr(self, "project_scene", None)
+        source = scene.source(item) if scene is not None else None
+        if source is not None:
+            if self.tree.currentItem() is item:
+                scene.selected = item
+            self.set_view_mode("3d")
+            scene.set_checked(item, True)
+            scene.add(item, source, geometry)
+        else:
+            if scene is not None and kind == LIVE_STITCH_CLOUD and self.sample_item is not self.live_stitch_item:
+                scene.save_camera()
+            self.present_geometry(item, kind, geometry, frame=frame)
+
+    def present_geometry(self, item, kind, geometry, *, frame=False, defer_gpu=False):
+        scene = getattr(self, "project_scene", None)
         with QSignalBlocker(self.tree):
-            if self.sample_item is not None and self.sample_item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+            if (self.sample_item is not None and self.sample_item.flags() & Qt.ItemFlag.ItemIsUserCheckable
+                    and (scene is None or scene.source(self.sample_item) is None)):
                 self.sample_item.setCheckState(0, Qt.CheckState.Unchecked)
             self.sample_item = item
-            if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+            if item is not None and item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
                 item.setCheckState(0, Qt.CheckState.Checked)
 
         previous_viewport = self.viewport
@@ -1346,26 +1743,43 @@ class MainWindow(QMainWindow):
             previous_viewport.roi.changed.disconnect(self.update_roi_hint)
             previous_viewport.roi.notification.disconnect(self.log_message)
         previous_viewport.close()
-        self.viewport = self.create_viewport(geometry, None if frame else kind)
+        source = scene.source(item) if scene is not None else None
+        roi_key = source.key if source is not None else (None if frame else kind)
+        self.viewport = self.create_viewport(geometry, roi_key, defer_gpu=defer_gpu)
+        if item is None:
+            self.viewport.set_sample_visible(False)
         self.view_layout.replaceWidget(previous_viewport, self.viewport)
-        self.view_hint.setText(self.live_summary() if kind == LIVE_STITCH_CLOUD else VIEW_CONTROLS)
+        hint = self.live_summary() if kind == LIVE_STITCH_CLOUD else VIEW_CONTROLS
+        self.view_hint.setText(hint if item is not None else "当前视图为空")
         self.update_roi_toolbar()
         previous_viewport.deleteLater()
         self.set_preview_busy(False)
         is_cloud = kind in CLOUD_PREVIEWS
+        if scene is not None and kind == LIVE_STITCH_CLOUD:
+            self.points_on_top.hide()
         caption = "显示点云" if is_cloud else "显示模型"
         self.toggle.setText(caption)
         self.toggle.setToolTip(caption)
-        self.toggle.setEnabled(True)
-        self.toggle.setChecked(True)
+        self.toggle.setEnabled(item is not None)
+        with QSignalBlocker(self.toggle):
+            self.toggle.setChecked(item is not None)
         self.set_render_backend(self.initial_render_backend(), "")
         self.render_backend.setVisible(is_cloud)
         self.viewport.show()
+        self.measurement.viewport_changed()
 
     def finish_stitched_preview(self, geometry):
         self.preview_geometries[STITCHED_CLOUD] = geometry
         if self.tree.currentItem() is self.stitched_item:
             self.activate_preview(self.stitched_item)
+
+    def toggle_selected_sample(self, visible):
+        scene = self.project_scene
+        if self.sample_item is None or self.sample_item is not self.live_stitch_item:
+            if self.geometry_edit.is_tree_item(scene.selected) and scene.source(scene.selected) is not None:
+                scene.request(scene.selected, visible, select=True)
+                return
+        self.set_sample_visible(visible)
 
     def set_sample_visible(self, visible):
         changed = self.viewport.sample_visible != visible
